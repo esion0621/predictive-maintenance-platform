@@ -4,7 +4,7 @@
 # MySQL 连接信息
 MYSQL_HOST="master"
 MYSQL_USER="root"
-MYSQL_PASSWORD="060201"
+MYSQL_PASSWORD=""
 MYSQL_DB="predictive_maintenance"
 
 # HDFS 原始数据路径

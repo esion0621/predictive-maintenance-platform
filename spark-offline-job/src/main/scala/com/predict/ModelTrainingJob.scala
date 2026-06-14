@@ -23,7 +23,7 @@ object ModelTrainingJob {
   val HDFS_MODEL_BASE = "hdfs://master:9000/models"
   val MYSQL_URL = "jdbc:mysql://master:3306/predictive_maintenance?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=utf-8"
   val MYSQL_USER = "root"
-  val MYSQL_PASSWORD = "060201"
+  val MYSQL_PASSWORD = ""
 
   val featureCols = Array(
     "avg_temp", "max_vibration", "current_variance", "pressure_change_rate"

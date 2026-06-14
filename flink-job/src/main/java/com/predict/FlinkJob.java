@@ -121,7 +121,7 @@ public class FlinkJob {
 
         DataStream<AnomalyResult> modelResultStream = featureStream.map(new ModelLoader());
 
-        // 合并 CEP 和模型两条结果流
+        // union 是架构枢纽：已知故障走规则，未知异常走模型，两条路径互不挤占
         DataStream<AnomalyResult> resultStream = cepResultStream.union(modelResultStream);
 
         resultStream.addSink(new RedisSink()).name("Redis Sink");

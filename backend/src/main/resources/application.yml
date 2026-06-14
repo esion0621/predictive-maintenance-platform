@@ -6,7 +6,7 @@ spring:
   datasource:
     url: jdbc:mysql://master:3306/predictive_maintenance?allowPublicKeyRetrieval=true&useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=utf-8
     username: root
-    password: '060201'
+    password: ''
     driver-class-name: com.mysql.cj.jdbc.Driver
     # HikariCP连接池配置
     hikari:
@@ -22,7 +22,7 @@ spring:
     redis:
       host: slave1
       port: 6379
-      password: '123456'
+      password: ''
       database: 0
       timeout: 5000ms
       lettuce:

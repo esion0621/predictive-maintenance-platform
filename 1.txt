@@ -10,4 +10,4 @@ kafka-topics.sh --delete \
   --topic device-sensor
 
 
-mysql -u root -p060201 < ~/job/create_tables.sql
+mysql -u root - < ~/job/create_tables.sql

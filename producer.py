@@ -20,7 +20,7 @@ KAFKA_TOPIC = 'device-sensor'
 MYSQL_CONFIG = {
     'host': 'master',
     'user': 'root',
-    'password': '060201',
+    'password': '',
     'database': 'predictive_maintenance'
 }
 

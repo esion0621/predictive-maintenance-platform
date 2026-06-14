@@ -16,7 +16,7 @@ object DailyStatsJob {
   val HDFS_DATA_BASE = "hdfs://master:9000/data/history/sensor"
   val MYSQL_URL = "jdbc:mysql://master:3306/predictive_maintenance?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=utf-8"
   val MYSQL_USER = "root"
-  val MYSQL_PASSWORD = "060201"
+  val MYSQL_PASSWORD = ""
 
   def main(args: Array[String]): Unit = {
     val spark = SparkSession.builder()

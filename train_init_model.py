@@ -23,7 +23,7 @@ import pymysql
 MYSQL_CONFIG = {
     'host': 'master',
     'user': 'root',
-    'password': '060201',
+    'password': '',
     'database': 'predictive_maintenance'
 }
 OUTPUT_DIR = '/home/hadoop/tmp'
