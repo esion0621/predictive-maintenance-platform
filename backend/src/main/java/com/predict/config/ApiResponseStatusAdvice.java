@@ -24,7 +24,7 @@ public class ApiResponseStatusAdvice implements ResponseBodyAdvice<Object> {
     public Object beforeBodyWrite(Object body, MethodParameter returnType, MediaType selectedContentType,
                                   Class converterType, ServerHttpRequest request, ServerHttpResponse response) {
         if (body instanceof ApiResponse<?> && response instanceof ServletServerHttpResponse servletResponse) {
-            int code = ((ApiResponse<?>) body).getCode();
+            Integer code = ((ApiResponse<?>) body).getCode();
             if (code != null && code != 200) {
                 servletResponse.setStatusCode(org.springframework.http.HttpStatus.valueOf(code));
             }

@@ -87,6 +87,14 @@ public class DeviceServiceImpl implements DeviceService {
         return list;
     }
 
+    private static Double toDouble(Object obj) {
+        return obj == null ? 0.0 : Double.parseDouble(obj.toString());
+    }
+
+    private static Long toLong(Object obj) {
+        return obj == null ? 0L : Long.parseLong(obj.toString());
+    }
+
     @Override
     public List<DeviceInfoDTO> getAllDeviceInfo() {
         log.debug("获取所有设备基础信息");

@@ -73,7 +73,10 @@ public class FeatureExtractor extends KeyedProcessFunction<String, SensorData, F
                 windowData.add(data);
             }
         }
-        retained.forEach(windowBuffer::add);
+        // ListState.add 声明了受检异常，不能直接作为 forEach 的 Consumer
+        for (SensorData data : retained) {
+            windowBuffer.add(data);
+        }
 
         if (windowData.isEmpty()) return;
 

@@ -47,10 +47,6 @@ const ModelMetricsCard = ({ modelVersion, modelMetrics }) => {
     const f1Chart = echarts.init(f1Ref.current)
 
     // RMSE 为 0 表示该指标不适用于分类模型（anomaly 模型只记录 accuracy / f1）
-    const rmseChart = echarts.init(rmseRef.current)
-    const accChart = echarts.init(accRef.current)
-    const f1Chart = echarts.init(f1Ref.current)
-
     rmseChart.setOption(gauge(0, 1, '{value}'))
     rmseChart.setOption({ series: [{ data: [{ value: formatNumber(Number(modelMetrics.rmse) || 0) }] }] })
     accChart.setOption(gauge(0, 100, '{value}%'))

@@ -40,7 +40,7 @@ public class CEPRuleDetector extends KeyedProcessFunction<String, SensorData, An
         lastTemp = getRuntimeContext().getState(new ValueStateDescriptor<>("cepLastTemp", Double.class));
         tempRiseCount = getRuntimeContext().getState(new ValueStateDescriptor<>("cepTempRiseCount", Integer.class));
         lastPressure = getRuntimeContext().getState(new ValueStateDescriptor<>("cepLastPressure", Double.class));
-        lastAlarmTime = getRuntimeContext().getState(new MapStateDescriptor<>("cepLastAlarmTime", String.class, Long.class));
+        lastAlarmTime = getRuntimeContext().getMapState(new MapStateDescriptor<>("cepLastAlarmTime", String.class, Long.class));
     }
 
     @Override
