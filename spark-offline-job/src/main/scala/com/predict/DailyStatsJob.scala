@@ -36,54 +36,63 @@ object DailyStatsJob {
       .config("spark.sql.files.ignoreCorruptFiles", "true")
       .getOrCreate()
 
-    try {
-      val targetDate = if (args.length > 0) LocalDate.parse(args(0)) else LocalDate.now().minusDays(1)
-      val targetDateStr = targetDate.toString
-      logger.info(s"Processing date: $targetDateStr")
-
-      val hdfsPath = s"$HDFS_DATA_BASE/dt=$targetDateStr"
-      logger.info(s"Reading HDFS path: $hdfsPath")
-
-      if (!HdfsUtils.exists(hdfsPath)) {
-        logger.warn(s"Directory $hdfsPath does not exist. No data to process. Exiting gracefully.")
-        return
+    // System.exit 不会执行 finally，所以退出码由 run 返回，spark.stop() 在这里统一保证
+    val exitCode =
+      try {
+        run(spark, args)
+      } catch {
+        case e: Exception =>
+          logger.error("Daily stats job failed", e)
+          1
+      } finally {
+        spark.stop()
       }
+    if (exitCode != 0) sys.exit(exitCode)
+  }
 
-      val rawDF = spark.read.parquet(hdfsPath)
+  /** @return 退出码：0 成功（含无数据可处理），1 失败 */
+  def run(spark: SparkSession, args: Array[String]): Int = {
+    val targetDate = if (args.length > 0) LocalDate.parse(args(0)) else LocalDate.now().minusDays(1)
+    val targetDateStr = targetDate.toString
+    logger.info(s"Processing date: $targetDateStr")
 
-      if (rawDF.isEmpty) {
-        logger.warn(s"No data found for date $targetDateStr. Exiting.")
-        return
-      }
+    val hdfsPath = s"$HDFS_DATA_BASE/dt=$targetDateStr"
+    logger.info(s"Reading HDFS path: $hdfsPath")
 
-      val df = rawDF.withColumnRenamed("deviceId", "device_id")
-
-      val dailyStatsDF = df
-        .groupBy("device_id")
-        .agg(
-          avg("temperature").alias("avg_temp"),
-          max("vibration").alias("max_vibration"),
-          avg("current").alias("avg_current"),
-          avg("pressure").alias("avg_pressure")
-        )
-        // stat_date 直接用 DATE 类型写入，不依赖 JDBC 对字符串的隐式转换
-        .withColumn("stat_date", to_date(lit(targetDateStr)))
-
-      dailyStatsDF.show(20, truncate = false)
-      logger.info(s"Calculated daily stats for ${dailyStatsDF.count()} devices.")
-
-      truncateStagingTable()
-      writeToStaging(dailyStatsDF)
-      swapIntoTarget(java.sql.Date.valueOf(targetDate))
-
-      logger.info(s"Daily stats job completed successfully for date $targetDateStr.")
-    } catch {
-      case e: Exception =>
-        logger.error("Daily stats job failed", e)
-        sys.exit(1)
-    } finally {
-      spark.stop()
+    if (!HdfsUtils.exists(hdfsPath)) {
+      logger.warn(s"Directory $hdfsPath does not exist. No data to process. Exiting gracefully.")
+      return 0
     }
+
+    val rawDF = spark.read.parquet(hdfsPath)
+
+    if (rawDF.isEmpty) {
+      logger.warn(s"No data found for date $targetDateStr. Exiting.")
+      return 0
+    }
+
+    val df = rawDF.withColumnRenamed("deviceId", "device_id")
+
+    val dailyStatsDF = df
+      .groupBy("device_id")
+      .agg(
+        avg("temperature").alias("avg_temp"),
+        max("vibration").alias("max_vibration"),
+        avg("current").alias("avg_current"),
+        avg("pressure").alias("avg_pressure")
+      )
+      // stat_date 直接用 DATE 类型写入，不依赖 JDBC 对字符串的隐式转换
+      .withColumn("stat_date", to_date(lit(targetDateStr)))
+
+    dailyStatsDF.show(20, truncate = false)
+    logger.info(s"Calculated daily stats for ${dailyStatsDF.count()} devices.")
+
+    truncateStagingTable()
+    writeToStaging(dailyStatsDF)
+    swapIntoTarget(java.sql.Date.valueOf(targetDate))
+
+    logger.info(s"Daily stats job completed successfully for date $targetDateStr.")
+    0
   }
 
   def truncateStagingTable(): Unit = {

@@ -63,81 +63,90 @@ object ModelTrainingJob {
       .config("spark.sql.files.ignoreCorruptFiles", "true")
       .getOrCreate()
 
-    try {
-      val endDate = LocalDate.now().minusDays(1)
-      val startDate = endDate.minusDays(TRAINING_DAYS - 1L)
-      logger.info(s"Training data range: $startDate to $endDate ($TRAINING_DAYS days)")
-
-      val df = readHistoricalData(spark, startDate, endDate)
-      if (df.isEmpty) {
-        logger.error("No historical data found. Exiting.")
-        sys.exit(1)
+    // System.exit 不会执行 finally，所以退出码由 run 返回，spark.stop() 在这里统一保证
+    val exitCode =
+      try {
+        run(spark)
+      } catch {
+        case e: Exception =>
+          logger.error("Model training job failed", e)
+          1
+      } finally {
+        spark.stop()
       }
-      logger.info(s"Loaded ${df.count()} raw records.")
+    if (exitCode != 0) sys.exit(exitCode)
+  }
 
-      val featureDF = engineerFeatures(df)
-      featureDF.cache()
-      logger.info("Feature engineering completed.")
+  /** @return 退出码：0 成功或无需更新，1 失败 */
+  def run(spark: SparkSession): Int = {
+    val endDate = LocalDate.now().minusDays(1)
+    val startDate = endDate.minusDays(TRAINING_DAYS - 1L)
+    logger.info(s"Training data range: $startDate to $endDate ($TRAINING_DAYS days)")
 
-      val labeledDF = buildLabels(featureDF)(spark)
-      labeledDF.cache()
-      logger.info("Label and RUL construction completed.")
-
-      // 打印标签分布
-      labeledDF.groupBy("label").count().show()
-      val totalRows = labeledDF.count()
-      val abnormalRows = labeledDF.filter(col("label") === 1).count()
-      logger.info(s"Label distribution: total=$totalRows, abnormal=$abnormalRows (${abnormalRows.toDouble / totalRows * 100}%.1f%%)")
-
-      // 训练异常检测模型
-      logger.info("Training anomaly detection model (Random Forest)...")
-      val (anomalyModel, anomalyScaler, anomalyMetrics) = trainAnomalyDetectionModel(labeledDF)
-
-      // 训练RUL模型（离线评估用）
-      logger.info("Training RUL prediction model (GBDT, offline evaluation only)...")
-      val (rulModel, rulMetrics) = trainRulModel(labeledDF)
-
-      // 与"当前活跃模型"的指标比较，决定是否发布
-      val prevAnomalyMetrics = getActiveModelMetrics("anomaly")
-      val prevRulMetrics = getActiveModelMetrics("rul")
-
-      val anomalyImproved = shouldUpdateModel(anomalyMetrics.f1Score, prevAnomalyMetrics.f1Score, isLowerBetter = false, ABS_IMPROVEMENT_THRESHOLD_F1)
-      val rulImproved = shouldUpdateModel(rulMetrics.rmse, prevRulMetrics.rmse, isLowerBetter = true, ABS_IMPROVEMENT_THRESHOLD_RMSE_DAYS)
-
-      if (!anomalyImproved) {
-        logger.warn(s"Anomaly model NOT published: anomaly-class F1 ${anomalyMetrics.f1Score} did not improve enough over active model (${prevAnomalyMetrics.f1Score})")
-      }
-      if (!rulImproved) {
-        logger.warn(s"RUL model NOT published: RMSE ${rulMetrics.rmse} did not improve enough over active model (${prevRulMetrics.rmse})")
-      }
-      if (!anomalyImproved && !rulImproved) {
-        logger.warn("No model improved. Skipping model update.")
-        sys.exit(0)
-      }
-
-      val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-
-      if (anomalyImproved) {
-        val anomalyJsonPath = ModelExportUtils.exportRandomForestToJson(anomalyModel, anomalyScaler, timestamp, HDFS_MODEL_BASE)
-        updateModelMetadata("anomaly", timestamp, anomalyJsonPath, anomalyMetrics, spark)
-        updateModelIndex("anomaly", anomalyJsonPath)
-        logger.info(s"Anomaly model exported (accuracy=${anomalyMetrics.accuracy}, f1=${anomalyMetrics.f1Score})")
-      }
-
-      if (rulImproved) {
-        val rulJsonPath = ModelExportUtils.exportGbtToJson(rulModel, timestamp, HDFS_MODEL_BASE)
-        updateModelMetadata("rul", timestamp, rulJsonPath, rulMetrics, spark)
-        logger.info(s"RUL model exported for offline evaluation (rmse=${rulMetrics.rmse}); real-time RUL is rule-based in the backend")
-      }
-
-      logger.info("Model training job completed successfully.")
-    } catch {
-      case e: Exception =>
-        logger.error("Model training job failed", e)
-        sys.exit(1)
-    } finally {
-      spark.stop()
+    val df = readHistoricalData(spark, startDate, endDate)
+    if (df.isEmpty) {
+      logger.error("No historical data found. Exiting.")
+      return 1
     }
+    logger.info(s"Loaded ${df.count()} raw records.")
+
+    val featureDF = engineerFeatures(df)
+    featureDF.cache()
+    logger.info("Feature engineering completed.")
+
+    val labeledDF = buildLabels(featureDF)(spark)
+    labeledDF.cache()
+    logger.info("Label and RUL construction completed.")
+
+    // 打印标签分布
+    labeledDF.groupBy("label").count().show()
+    val totalRows = labeledDF.count()
+    val abnormalRows = labeledDF.filter(col("label") === 1).count()
+    logger.info(s"Label distribution: total=$totalRows, abnormal=$abnormalRows (${abnormalRows.toDouble / totalRows * 100}%.1f%%)")
+
+    // 训练异常检测模型
+    logger.info("Training anomaly detection model (Random Forest)...")
+    val (anomalyModel, anomalyScaler, anomalyMetrics) = trainAnomalyDetectionModel(labeledDF)
+
+    // 训练RUL模型（离线评估用）
+    logger.info("Training RUL prediction model (GBDT, offline evaluation only)...")
+    val (rulModel, rulMetrics) = trainRulModel(labeledDF)
+
+    // 与"当前活跃模型"的指标比较，决定是否发布
+    val prevAnomalyMetrics = getActiveModelMetrics("anomaly")
+    val prevRulMetrics = getActiveModelMetrics("rul")
+
+    val anomalyImproved = shouldUpdateModel(anomalyMetrics.f1Score, prevAnomalyMetrics.f1Score, isLowerBetter = false, ABS_IMPROVEMENT_THRESHOLD_F1)
+    val rulImproved = shouldUpdateModel(rulMetrics.rmse, prevRulMetrics.rmse, isLowerBetter = true, ABS_IMPROVEMENT_THRESHOLD_RMSE_DAYS)
+
+    if (!anomalyImproved) {
+      logger.warn(s"Anomaly model NOT published: anomaly-class F1 ${anomalyMetrics.f1Score} did not improve enough over active model (${prevAnomalyMetrics.f1Score})")
+    }
+    if (!rulImproved) {
+      logger.warn(s"RUL model NOT published: RMSE ${rulMetrics.rmse} did not improve enough over active model (${prevRulMetrics.rmse})")
+    }
+    if (!anomalyImproved && !rulImproved) {
+      logger.warn("No model improved. Skipping model update.")
+      return 0
+    }
+
+    val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+
+    if (anomalyImproved) {
+      val anomalyJsonPath = ModelExportUtils.exportRandomForestToJson(anomalyModel, anomalyScaler, timestamp, HDFS_MODEL_BASE)
+      updateModelMetadata("anomaly", timestamp, anomalyJsonPath, anomalyMetrics, spark)
+      updateModelIndex("anomaly", anomalyJsonPath)
+      logger.info(s"Anomaly model exported (accuracy=${anomalyMetrics.accuracy}, f1=${anomalyMetrics.f1Score})")
+    }
+
+    if (rulImproved) {
+      val rulJsonPath = ModelExportUtils.exportGbtToJson(rulModel, timestamp, HDFS_MODEL_BASE)
+      updateModelMetadata("rul", timestamp, rulJsonPath, rulMetrics, spark)
+      logger.info(s"RUL model exported for offline evaluation (rmse=${rulMetrics.rmse}); real-time RUL is rule-based in the backend")
+    }
+
+    logger.info("Model training job completed successfully.")
+    0
   }
 
   def readHistoricalData(spark: SparkSession, startDate: LocalDate, endDate: LocalDate): DataFrame = {

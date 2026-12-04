@@ -45,7 +45,7 @@ public class DeviceServiceImpl implements DeviceService {
         log.debug("获取所有设备最新状态");
         List<DeviceInfo> allDevices = deviceInfoMapper.selectList(null);
         if (allDevices == null || allDevices.isEmpty()) {
-            log.warn("没有找到任何设备信息");
+            log.info("没有找到任何设备信息");
             return Collections.emptyList();
         }
 
@@ -100,7 +100,7 @@ public class DeviceServiceImpl implements DeviceService {
         log.debug("获取所有设备基础信息");
         List<DeviceInfo> devices = deviceInfoMapper.selectList(null);
         if (devices == null || devices.isEmpty()) {
-            log.warn("没有找到设备信息");
+            log.info("没有找到设备信息");
             return Collections.emptyList();
         }
         return devices.stream().map(device -> {
@@ -251,7 +251,7 @@ public class DeviceServiceImpl implements DeviceService {
         log.debug("查询当前激活的模型版本: modelType={}", modelType);
         ModelVersion entity = modelVersionMapper.selectActiveModelByType(modelType);
         if (entity == null) {
-            log.warn("未找到激活的模型版本: modelType={}", modelType);
+            log.info("未找到激活的模型版本: modelType={}", modelType);
             return null;
         }
         return convertToDTO(entity);
@@ -262,7 +262,7 @@ public class DeviceServiceImpl implements DeviceService {
         log.debug("查询模型版本历史");
         List<ModelVersion> entities = modelVersionMapper.selectLatestVersions();
         if (entities == null || entities.isEmpty()) {
-            log.warn("没有模型版本记录");
+            log.info("没有模型版本记录");
             return Collections.emptyList();
         }
         return entities.stream().map(this::convertToDTO).collect(Collectors.toList());
@@ -284,7 +284,7 @@ public class DeviceServiceImpl implements DeviceService {
         log.debug("查询模型最新指标: modelId={}", modelId);
         ModelMetrics metrics = modelMetricsMapper.selectLatestByModelId(modelId);
         if (metrics == null) {
-            log.warn("未找到模型指标: modelId={}", modelId);
+            log.info("未找到模型指标: modelId={}", modelId);
         }
         return metrics;
     }
