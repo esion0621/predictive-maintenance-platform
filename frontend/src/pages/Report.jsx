@@ -13,9 +13,10 @@ const Report = () => {
 
   const fetchData = async () => {
     try {
+      // 没有激活模型时后端返回 404，这里按"暂无模型"处理，不影响告警统计展示
       const [statsRes, versionRes] = await Promise.all([
         getAlarmStats(7),
-        getCurrentModelVersion('anomaly')
+        getCurrentModelVersion('anomaly').catch(() => ({ data: null }))
       ])
       setAlarmStats(statsRes.data || [])
       setModelVersion(versionRes.data)
@@ -28,6 +29,8 @@ const Report = () => {
         } catch {
           setModelMetrics(null)
         }
+      } else {
+        setModelMetrics(null)
       }
     } catch (error) {
       console.error('获取报表数据失败', error)

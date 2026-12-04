@@ -1,0 +1,38 @@
+# ---- 构建产物 ----
+target/
+dist/
+build/
+*.class
+*.jar
+!.github/**/*.jar
+
+# ---- Node ----
+node_modules/
+npm-debug.log*
+yarn-error.log*
+
+# ---- IDE / OS ----
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
+
+# ---- 日志与临时文件 ----
+logs/
+*.log
+*.tmp
+*.swp
+
+# ---- 本地配置与凭据（永远不要提交真实密码）----
+.env
+*.local.properties
+
+# ---- Python ----
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# ---- 本地工具目录 ----
+.qoder-input-files/

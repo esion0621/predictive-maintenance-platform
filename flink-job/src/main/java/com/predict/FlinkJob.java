@@ -2,7 +2,6 @@ package com.predict;
 
 import com.predict.config.JobConfig;
 import com.predict.pojo.AnomalyResult;
-import com.predict.pojo.FeatureWindow;
 import com.predict.pojo.SensorData;
 import com.predict.process.CEPRuleDetector;
 import com.predict.process.FeatureExtractor;
@@ -11,7 +10,7 @@ import com.predict.sink.MySQLSink;
 import com.predict.sink.RedisSink;
 import com.predict.source.SensorDataDeserializationSchema;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
-import org.apache.flink.configuration.MemorySize;
+import org.apache.flink.api.common.functions.FilterFunction;
 import org.apache.flink.connector.file.sink.FileSink;
 import org.apache.flink.contrib.streaming.state.RocksDBStateBackend;
 import org.apache.flink.core.fs.Path;
@@ -21,11 +20,13 @@ import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.sink.filesystem.BucketAssigner;
 import org.apache.flink.streaming.api.functions.sink.filesystem.bucketassigners.SimpleVersionedStringSerializer;
-import org.apache.flink.streaming.connectors.kafka.FlinkKafkaConsumer;
 import org.apache.flink.streaming.api.functions.sink.filesystem.rollingpolicies.CheckpointRollingPolicy;
 import org.apache.flink.streaming.api.functions.sink.filesystem.PartFileInfo;
+import org.apache.flink.streaming.connectors.kafka.FlinkKafkaConsumer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.io.IOException;
-import org.apache.flink.api.common.functions.FilterFunction;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -35,11 +36,13 @@ import java.util.Properties;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class FlinkJob {
+    private static final Logger LOG = LoggerFactory.getLogger(FlinkJob.class);
+
     public static void main(String[] args) throws Exception {
         StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
         env.setParallelism(2);
 
-        env.setStateBackend(new RocksDBStateBackend("hdfs://master:9000" + JobConfig.HDFS_CHECKPOINT_PATH));
+        env.setStateBackend(new RocksDBStateBackend(JobConfig.HDFS_NAMENODE + JobConfig.HDFS_CHECKPOINT_PATH));
         env.enableCheckpointing(60000);
         env.getCheckpointConfig().setMinPauseBetweenCheckpoints(30000);
         env.getCheckpointConfig().setCheckpointTimeout(600000);
@@ -58,28 +61,18 @@ public class FlinkJob {
                         .withTimestampAssigner((event, timestamp) -> event.getTimestamp())
         );
 
-        DataStream<SensorData> sensorStream = env.addSource(kafkaSource);
-        // 数据清洗：过滤异常值，并重新赋值给 sensorStream
+        DataStream<SensorData> sensorStream = env.addSource(kafkaSource).name("Kafka Source");
+        // 数据清洗：过滤非法值/解析失败的记录。合法区间在 JobConfig 中，必须与 producer.py 的 LIMITS 一致。
         sensorStream = sensorStream
-            .filter(new FilterFunction<SensorData>() {
-                @Override
-                public boolean filter(SensorData value) {
-                    boolean valid = value.getTemperature() >= 20 && value.getTemperature() <= 150 &&
-                                    value.getVibration() >= 0.1 && value.getVibration() <= 10 &&
-                                    value.getCurrent() >= 0.5 && value.getCurrent() <= 5 &&
-                                    value.getPressure() >= 85 && value.getPressure() <= 130;
-                    if (!valid) {
-                        System.err.println("Dropping invalid record: " + value);
-                    }
-                    return valid;
-                }
-            });
-        
+                .filter(new SensorDataFilter())
+                .name("Data Cleaning");
 
-        // ----- 使用 Parquet 格式写入 HDFS，并使用自定义的 CheckpointRollingPolicy -----
+
+        // ----- 使用 Parquet 格式写入 HDFS，按天分区（dt=yyyy-MM-dd），按大小/时间滚动 -----
         Path parquetOutputPath = new Path(JobConfig.HDFS_SENSOR_OUTPUT_PATH);
         ParquetWriterFactory<SensorData> writerFactory = AvroParquetWriters.forReflectRecord(SensorData.class);
         final ConcurrentHashMap<String, Long> bucketCreationTime = new ConcurrentHashMap<>();
+        final long rollSizeBytes = 128L * 1024 * 1024;
 
         FileSink<SensorData> parquetSink = FileSink
                 .forBulkFormat(parquetOutputPath, writerFactory)
@@ -87,12 +80,13 @@ public class FlinkJob {
                 .withRollingPolicy(new CheckpointRollingPolicy<SensorData, String>() {
                     @Override
                     public boolean shouldRollOnCheckpoint(PartFileInfo<String> partFileState) {
-                        return true;
+                        // 不按 checkpoint 滚动：每分钟一个小文件会产生大量 HDFS 小文件
+                        return false;
                     }
 
                     @Override
                     public boolean shouldRollOnEvent(PartFileInfo<String> partFileState, SensorData element) throws IOException {
-                        return partFileState.getSize() > 104857600L;
+                        return partFileState.getSize() > rollSizeBytes;
                     }
 
                     @Override
@@ -114,20 +108,40 @@ public class FlinkJob {
                 .keyBy(SensorData::getDeviceId)
                 .process(new CEPRuleDetector()).name("CEP Rule Detector");
 
-        // 特征提取 + 模型推理（原路径不变）
-        DataStream<FeatureWindow> featureStream = sensorStream
+        // 特征提取 + 模型推理
+        DataStream<AnomalyResult> modelResultStream = sensorStream
                 .keyBy(SensorData::getDeviceId)
-                .process(new FeatureExtractor());
+                .process(new FeatureExtractor()).name("Feature Extractor")
+                .map(new ModelLoader()).name("Model Inference");
 
-        DataStream<AnomalyResult> modelResultStream = featureStream.map(new ModelLoader());
-
-        // union 是架构枢纽：已知故障走规则，未知异常走模型，两条路径互不挤占
+        // union：已知故障走规则，未知异常走模型；两路独立写入 Redis/MySQL，告警按指纹去重
         DataStream<AnomalyResult> resultStream = cepResultStream.union(modelResultStream);
 
         resultStream.addSink(new RedisSink()).name("Redis Sink");
         resultStream.addSink(new MySQLSink()).name("MySQL Sink");
 
         env.execute("Device Anomaly Detection Job");
+    }
+
+    /** 非法值直接丢弃并计数；解析失败的记录全为 0，同样在这里被过滤。 */
+    public static class SensorDataFilter implements FilterFunction<SensorData> {
+        private static final Logger FILTER_LOG = LoggerFactory.getLogger(SensorDataFilter.class);
+        private transient long dropped;
+
+        @Override
+        public boolean filter(SensorData value) {
+            boolean valid = value.getTemperature() >= JobConfig.MIN_TEMPERATURE && value.getTemperature() <= JobConfig.MAX_TEMPERATURE &&
+                            value.getVibration() >= JobConfig.MIN_VIBRATION && value.getVibration() <= JobConfig.MAX_VIBRATION &&
+                            value.getCurrent() >= JobConfig.MIN_CURRENT && value.getCurrent() <= JobConfig.MAX_CURRENT &&
+                            value.getPressure() >= JobConfig.MIN_PRESSURE && value.getPressure() <= JobConfig.MAX_PRESSURE;
+            if (!valid) {
+                dropped++;
+                if (dropped % 100 == 1) {
+                    FILTER_LOG.warn("Dropped {} invalid records so far on this subtask, last: {}", dropped, value);
+                }
+            }
+            return valid;
+        }
     }
 
     public static class DateTimeBucketAssigner implements BucketAssigner<SensorData, String> {
@@ -146,4 +160,3 @@ public class FlinkJob {
         }
     }
 }
-

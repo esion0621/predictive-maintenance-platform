@@ -11,7 +11,11 @@ import org.springframework.web.bind.annotation.*;
 
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 
+/**
+ * 统一返回 ApiResponse；HTTP 状态码由 ApiResponseStatusAdvice 设为与 code 一致。
+ */
 @Slf4j
 @RestController
 @RequestMapping("/devices")
@@ -22,10 +26,9 @@ public class DeviceController {
 
     @GetMapping("/latest")
     public ApiResponse<List<DeviceLatestStatusDTO>> getDevicesLatest() {
-        log.info("收到请求: GET /devices/latest");
+        log.debug("收到请求: GET /devices/latest");
         try {
-            List<DeviceLatestStatusDTO> data = deviceService.getAllDevicesLatestStatus();
-            return ApiResponse.success(data);
+            return ApiResponse.success(deviceService.getAllDevicesLatestStatus());
         } catch (Exception e) {
             log.error("获取设备最新状态失败", e);
             return ApiResponse.error("获取设备最新状态失败: " + e.getMessage());
@@ -34,10 +37,9 @@ public class DeviceController {
 
     @GetMapping("/info")
     public ApiResponse<List<DeviceInfoDTO>> getDeviceInfo() {
-        log.info("收到请求: GET /devices/info");
+        log.debug("收到请求: GET /devices/info");
         try {
-            List<DeviceInfoDTO> data = deviceService.getAllDeviceInfo();
-            return ApiResponse.success(data);
+            return ApiResponse.success(deviceService.getAllDeviceInfo());
         } catch (Exception e) {
             log.error("获取设备信息失败", e);
             return ApiResponse.error("获取设备信息失败: " + e.getMessage());
@@ -45,12 +47,11 @@ public class DeviceController {
     }
 
     @GetMapping("/alarms")
-    public ApiResponse<List<String>> getRecentAlarms(@RequestParam(defaultValue = "10") int limit) {
-        log.info("收到请求: GET /devices/alarms?limit={}", limit);
+    public ApiResponse<List<Map<String, Object>>> getRecentAlarms(@RequestParam(defaultValue = "10") int limit) {
+        log.debug("收到请求: GET /devices/alarms?limit={}", limit);
         try {
             if (limit > 100) limit = 100;
-            List<String> data = deviceService.getRecentAlarms(limit);
-            return ApiResponse.success(data);
+            return ApiResponse.success(deviceService.getRecentAlarms(limit));
         } catch (Exception e) {
             log.error("获取告警列表失败", e);
             return ApiResponse.error("获取告警列表失败: " + e.getMessage());
@@ -64,11 +65,10 @@ public class DeviceController {
             @RequestParam(required = false) @DateTimeFormat(pattern = "yyyy-MM-dd") LocalDate endDate,
             @RequestParam(defaultValue = "1") Integer pageNum,
             @RequestParam(defaultValue = "20") Integer pageSize) {
-        log.info("收到请求: GET /devices/{}/history, startDate={}, endDate={}, page={}, size={}",
+        log.debug("收到请求: GET /devices/{}/history, startDate={}, endDate={}, page={}, size={}",
                 deviceId, startDate, endDate, pageNum, pageSize);
         try {
-            PageResult<DeviceDailyStats> data = deviceService.getDeviceHistory(deviceId, startDate, endDate, pageNum, pageSize);
-            return ApiResponse.success(data);
+            return ApiResponse.success(deviceService.getDeviceHistory(deviceId, startDate, endDate, pageNum, pageSize));
         } catch (IllegalArgumentException e) {
             return ApiResponse.error(400, e.getMessage());
         } catch (Exception e) {
@@ -77,12 +77,12 @@ public class DeviceController {
         }
     }
 
+    /** 单设备剩余寿命 */
     @GetMapping("/{id}/rul")
     public ApiResponse<DeviceRULResultDTO> getDeviceRUL(@PathVariable("id") String deviceId) {
-        log.info("收到请求: GET /devices/{}/rul", deviceId);
+        log.debug("收到请求: GET /devices/{}/rul", deviceId);
         try {
-            DeviceRULResultDTO data = deviceService.getDeviceRUL(deviceId);
-            return ApiResponse.success(data);
+            return ApiResponse.success(deviceService.getDeviceRUL(deviceId));
         } catch (IllegalArgumentException e) {
             return ApiResponse.error(400, e.getMessage());
         } catch (Exception e) {
@@ -91,12 +91,23 @@ public class DeviceController {
         }
     }
 
+    /** 批量：所有设备的剩余寿命（一次 pipeline 读取，替代前端逐台请求） */
+    @GetMapping("/rul")
+    public ApiResponse<List<DeviceRULResultDTO>> getAllDevicesRUL() {
+        log.debug("收到请求: GET /devices/rul");
+        try {
+            return ApiResponse.success(deviceService.getAllDevicesRUL());
+        } catch (Exception e) {
+            log.error("批量获取设备RUL失败", e);
+            return ApiResponse.error("批量获取设备RUL失败: " + e.getMessage());
+        }
+    }
+
     @GetMapping("/reports/alarm-stats")
     public ApiResponse<List<AlarmStatsDTO>> getAlarmStats(@RequestParam(defaultValue = "7") Integer days) {
-        log.info("收到请求: GET /reports/alarm-stats?days={}", days);
+        log.debug("收到请求: GET /devices/reports/alarm-stats?days={}", days);
         try {
-            List<AlarmStatsDTO> data = deviceService.getAlarmStatsByDevice(days);
-            return ApiResponse.success(data);
+            return ApiResponse.success(deviceService.getAlarmStatsByDevice(days));
         } catch (Exception e) {
             log.error("获取告警统计失败", e);
             return ApiResponse.error("获取告警统计失败: " + e.getMessage());
@@ -105,7 +116,7 @@ public class DeviceController {
 
     @GetMapping("/models/version")
     public ApiResponse<ModelVersionDTO> getCurrentModelVersion(@RequestParam(defaultValue = "anomaly") String modelType) {
-        log.info("收到请求: GET /models/version?modelType={}", modelType);
+        log.debug("收到请求: GET /devices/models/version?modelType={}", modelType);
         try {
             ModelVersionDTO data = deviceService.getCurrentModelVersion(modelType);
             if (data == null) {
@@ -120,10 +131,9 @@ public class DeviceController {
 
     @GetMapping("/models/versions")
     public ApiResponse<List<ModelVersionDTO>> getModelVersionHistory() {
-        log.info("收到请求: GET /models/versions");
+        log.debug("收到请求: GET /devices/models/versions");
         try {
-            List<ModelVersionDTO> data = deviceService.getModelVersionHistory();
-            return ApiResponse.success(data);
+            return ApiResponse.success(deviceService.getModelVersionHistory());
         } catch (Exception e) {
             log.error("获取模型版本历史失败", e);
             return ApiResponse.error("获取模型版本历史失败: " + e.getMessage());
@@ -133,7 +143,7 @@ public class DeviceController {
     // ========== model_metrics 相关接口 ==========
     @GetMapping("/models/{modelId}/metrics/latest")
     public ApiResponse<ModelMetrics> getLatestModelMetrics(@PathVariable Integer modelId) {
-        log.info("收到请求: GET /models/{}/metrics/latest", modelId);
+        log.debug("收到请求: GET /devices/models/{}/metrics/latest", modelId);
         try {
             ModelMetrics data = deviceService.getLatestModelMetrics(modelId);
             if (data == null) {
@@ -148,12 +158,11 @@ public class DeviceController {
 
     @GetMapping("/models/{modelId}/metrics/history")
     public ApiResponse<List<ModelMetrics>> getModelMetricsHistory(@PathVariable Integer modelId) {
-        log.info("收到请求: GET /models/{}/metrics/history", modelId);
+        log.debug("收到请求: GET /devices/models/{}/metrics/history", modelId);
         try {
-            List<ModelMetrics> data = deviceService.getModelMetricsHistory(modelId);
-            return ApiResponse.success(data);
+            return ApiResponse.success(deviceService.getModelMetricsHistory(modelId));
         } catch (Exception e) {
-            log.error("获取模型指标历史失败", e);
+            log.error("获取模型历史指标失败", e);
             return ApiResponse.error("获取失败: " + e.getMessage());
         }
     }

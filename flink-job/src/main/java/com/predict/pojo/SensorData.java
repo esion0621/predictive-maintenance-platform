@@ -11,16 +11,24 @@ public class SensorData implements Serializable {
     private double vibration;
     private double current;
     private double pressure;
+    /** 由生产者给出的故障注入标记（真值），只用于离线训练打标签，不参与推理。 */
+    @JsonProperty("is_abnormal")
+    private boolean isAbnormal;
 
     public SensorData() {}
 
     public SensorData(String deviceId, long timestamp, double temperature, double vibration, double current, double pressure) {
+        this(deviceId, timestamp, temperature, vibration, current, pressure, false);
+    }
+
+    public SensorData(String deviceId, long timestamp, double temperature, double vibration, double current, double pressure, boolean isAbnormal) {
         this.deviceId = deviceId;
         this.timestamp = timestamp;
         this.temperature = temperature;
         this.vibration = vibration;
         this.current = current;
         this.pressure = pressure;
+        this.isAbnormal = isAbnormal;
     }
 
     // Getters and Setters
@@ -36,6 +44,8 @@ public class SensorData implements Serializable {
     public void setCurrent(double current) { this.current = current; }
     public double getPressure() { return pressure; }
     public void setPressure(double pressure) { this.pressure = pressure; }
+    public boolean getIsAbnormal() { return isAbnormal; }
+    public void setIsAbnormal(boolean isAbnormal) { this.isAbnormal = isAbnormal; }
 
     @Override
     public String toString() {
@@ -46,6 +56,7 @@ public class SensorData implements Serializable {
                 ", vibration=" + vibration +
                 ", current=" + current +
                 ", pressure=" + pressure +
+                ", isAbnormal=" + isAbnormal +
                 '}';
     }
 }

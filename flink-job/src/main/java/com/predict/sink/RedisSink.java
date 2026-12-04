@@ -11,8 +11,19 @@ import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
 import redis.clients.jedis.JedisPoolConfig;
 
+import java.util.HashMap;
+import java.util.Map;
+
+/**
+ * Redis 写入：
+ * - device:latest:{id}  Hash：原始传感器读数（temperature/vibration/current/pressure）+ anomaly_score + source + rule_id + update_time
+ * - alarm:list          List：最近 REDIS_ALARM_LIST_MAX 条告警 JSON
+ * CEP 与 MODEL 两路都写 latest，互不抑制：原始读数两者一致，anomaly_score 为最后一次写入的分数。
+ */
 public class RedisSink extends RichSinkFunction<AnomalyResult> {
     private static final Logger LOG = LoggerFactory.getLogger(RedisSink.class);
+    private static final int MAX_RETRIES = 3;
+
     private transient JedisPool jedisPool;
     private transient ObjectMapper objectMapper;
 
@@ -26,39 +37,47 @@ public class RedisSink extends RichSinkFunction<AnomalyResult> {
 
     @Override
     public void invoke(AnomalyResult value, Context context) throws Exception {
-        try (Jedis jedis = jedisPool.getResource()) {
-            String latestKey = "device:latest:" + value.getDeviceId();
-
-            // CEP 优先策略：如果当前 Redis 中 source=CEP 且时间差 < 10s，MODEL 结果不覆盖
-            String currentSource = jedis.hget(latestKey, "source");
-            String updateTimeStr = jedis.hget(latestKey, "update_time");
-            if ("MODEL".equals(value.getSource()) && "CEP".equals(currentSource) && updateTimeStr != null) {
-                try {
-                    long lastUpdate = Long.parseLong(updateTimeStr);
-                    if (System.currentTimeMillis() - lastUpdate < 10000) {
-                        return; // CEP 告警 10s 内，不覆盖
-                    }
-                } catch (NumberFormatException ignored) {}
-            }
-
-            // 更新设备最新状态
-            jedis.hset(latestKey, "temperature", String.valueOf(value.getFeatures()[0]));
-            jedis.hset(latestKey, "vibration", String.valueOf(value.getFeatures()[1]));
-            jedis.hset(latestKey, "current", String.valueOf(value.getFeatures()[2]));
-            jedis.hset(latestKey, "pressure", String.valueOf(value.getFeatures()[3]));
-            jedis.hset(latestKey, "anomaly_score", String.valueOf(value.getAnomalyScore()));
-            jedis.hset(latestKey, "update_time", String.valueOf(System.currentTimeMillis()));
-            jedis.hset(latestKey, "source", value.getSource() != null ? value.getSource() : "MODEL");
-            jedis.hset(latestKey, "rule_id", value.getRuleId() != null ? value.getRuleId() : "");
-
-            // 如果告警，加入告警列表
-            if (value.isAlarm()) {
-                String alarmJson = objectMapper.writeValueAsString(value);
-                jedis.lpush("alarm:list", alarmJson);
-                jedis.ltrim("alarm:list", 0, 99); // 保留最近100条
-            }
+        try {
+            writeWithRetry(value);
         } catch (Exception e) {
-            LOG.error("Redis write failed for device: {}", value.getDeviceId(), e);
+            LOG.error("Redis write failed for device {} after {} retries", value.getDeviceId(), MAX_RETRIES, e);
+        }
+    }
+
+    private void writeWithRetry(AnomalyResult value) throws Exception {
+        Exception last = null;
+        for (int attempt = 1; attempt <= MAX_RETRIES; attempt++) {
+            try (Jedis jedis = jedisPool.getResource()) {
+                write(jedis, value);
+                return;
+            } catch (Exception e) {
+                last = e;
+                LOG.warn("Redis write attempt {}/{} failed for device {}", attempt, MAX_RETRIES, value.getDeviceId());
+            }
+        }
+        throw last;
+    }
+
+    private void write(Jedis jedis, AnomalyResult value) throws Exception {
+        String latestKey = JobConfig.REDIS_DEVICE_LATEST_PREFIX + value.getDeviceId();
+        double[] raw = value.getRawSensor();
+
+        Map<String, String> status = new HashMap<>();
+        status.put("temperature", String.valueOf(raw[0]));
+        status.put("vibration", String.valueOf(raw[1]));
+        status.put("current", String.valueOf(raw[2]));
+        status.put("pressure", String.valueOf(raw[3]));
+        status.put("anomaly_score", String.valueOf(value.getAnomalyScore()));
+        status.put("update_time", String.valueOf(System.currentTimeMillis()));
+        status.put("source", value.getSource() != null ? value.getSource() : "MODEL");
+        status.put("rule_id", value.getRuleId() != null ? value.getRuleId() : "");
+        jedis.hset(latestKey, status);
+
+        // 如果告警，加入告警列表
+        if (value.isAlarm()) {
+            String alarmJson = objectMapper.writeValueAsString(value);
+            jedis.lpush(JobConfig.REDIS_ALARM_LIST_KEY, alarmJson);
+            jedis.ltrim(JobConfig.REDIS_ALARM_LIST_KEY, 0, JobConfig.REDIS_ALARM_LIST_MAX - 1);
         }
     }
 
@@ -69,4 +88,3 @@ public class RedisSink extends RichSinkFunction<AnomalyResult> {
         }
     }
 }
-

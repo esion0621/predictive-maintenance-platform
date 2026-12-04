@@ -9,14 +9,23 @@ import org.apache.spark.sql.functions._
 import com.predict.utils.HdfsUtils
 import org.slf4j.LoggerFactory
 
+/**
+ * 每日设备统计：读 HDFS 当天 Parquet -> 聚合 -> 写 MySQL device_daily_stats。
+ * 先写 staging 表，再在一个事务内"删当天 + 插入"，避免中途失败丢失当天数据。
+ */
 object DailyStatsJob {
 
   private val logger = LoggerFactory.getLogger(this.getClass)
 
-  val HDFS_DATA_BASE = "hdfs://master:9000/data/history/sensor"
-  val MYSQL_URL = "jdbc:mysql://master:3306/predictive_maintenance?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=utf-8"
-  val MYSQL_USER = "root"
-  val MYSQL_PASSWORD = ""
+  private def env(key: String, default: String): String =
+    Option(sys.env.get(key)).flatten.filter(_.trim.nonEmpty).getOrElse(default)
+
+  val HDFS_DATA_BASE = env("HDFS_DATA_BASE", "hdfs://master:9000/data/history/sensor")
+  val MYSQL_URL = s"jdbc:mysql://${env("MYSQL_HOST", "master")}:3306/predictive_maintenance?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=utf-8"
+  val MYSQL_USER = env("MYSQL_USER", "root")
+  val MYSQL_PASSWORD = env("MYSQL_PASSWORD", "")
+  val TARGET_TABLE = "device_daily_stats"
+  val STAGING_TABLE = "device_daily_stats_staging"
 
   def main(args: Array[String]): Unit = {
     val spark = SparkSession.builder()
@@ -40,7 +49,6 @@ object DailyStatsJob {
         return
       }
 
-      // 直接读取目录下所有文件（不指定扩展名过滤）
       val rawDF = spark.read.parquet(hdfsPath)
 
       if (rawDF.isEmpty) {
@@ -48,12 +56,7 @@ object DailyStatsJob {
         return
       }
 
-      val df = rawDF
-        .withColumnRenamed("deviceId", "device_id")
-        .withColumnRenamed("temperature", "temperature")
-        .withColumnRenamed("vibration", "vibration")
-        .withColumnRenamed("current", "current")
-        .withColumnRenamed("pressure", "pressure")
+      val df = rawDF.withColumnRenamed("deviceId", "device_id")
 
       val dailyStatsDF = df
         .groupBy("device_id")
@@ -63,16 +66,17 @@ object DailyStatsJob {
           avg("current").alias("avg_current"),
           avg("pressure").alias("avg_pressure")
         )
-        .withColumn("stat_date", lit(targetDateStr))
+        // stat_date 直接用 DATE 类型写入，不依赖 JDBC 对字符串的隐式转换
+        .withColumn("stat_date", to_date(lit(targetDateStr)))
 
       dailyStatsDF.show(20, truncate = false)
       logger.info(s"Calculated daily stats for ${dailyStatsDF.count()} devices.")
 
-      deleteExistingData(targetDateStr)
-      writeToMySQL(dailyStatsDF, targetDateStr)
+      truncateStagingTable()
+      writeToStaging(dailyStatsDF)
+      swapIntoTarget(java.sql.Date.valueOf(targetDate))
 
       logger.info(s"Daily stats job completed successfully for date $targetDateStr.")
-
     } catch {
       case e: Exception =>
         logger.error("Daily stats job failed", e)
@@ -82,33 +86,63 @@ object DailyStatsJob {
     }
   }
 
-  def deleteExistingData(statDate: String): Unit = {
+  def truncateStagingTable(): Unit = {
     var connection: Connection = null
     var pstmt: PreparedStatement = null
     try {
       Class.forName("com.mysql.cj.jdbc.Driver")
       connection = DriverManager.getConnection(MYSQL_URL, MYSQL_USER, MYSQL_PASSWORD)
-      val deleteSql = "DELETE FROM device_daily_stats WHERE stat_date = ?"
-      pstmt = connection.prepareStatement(deleteSql)
-      pstmt.setString(1, statDate)
-      val deletedCount = pstmt.executeUpdate()
-      logger.info(s"Deleted $deletedCount old records for date $statDate.")
-    } catch {
-      case e: Exception =>
-        logger.error(s"Failed to delete old data for date $statDate", e)
-        throw e
+      pstmt = connection.prepareStatement(s"TRUNCATE TABLE $STAGING_TABLE")
+      pstmt.executeUpdate()
     } finally {
       if (pstmt != null) pstmt.close()
       if (connection != null) connection.close()
     }
   }
 
-  def writeToMySQL(df: DataFrame, statDate: String): Unit = {
+  def writeToStaging(df: DataFrame): Unit = {
     val props = new Properties()
     props.setProperty("user", MYSQL_USER)
     props.setProperty("password", MYSQL_PASSWORD)
     props.setProperty("driver", "com.mysql.cj.jdbc.Driver")
-    df.write.mode(SaveMode.Append).jdbc(MYSQL_URL, "device_daily_stats", props)
-    logger.info(s"Successfully wrote ${df.count()} records to device_daily_stats table.")
+    df.write.mode(SaveMode.Append).jdbc(MYSQL_URL, STAGING_TABLE, props)
+  }
+
+  /** 单事务：删除目标表中当天数据，再把 staging 表数据搬入；任一步失败则回滚。 */
+  def swapIntoTarget(statDate: java.sql.Date): Unit = {
+    var connection: Connection = null
+    var pstmt: PreparedStatement = null
+    try {
+      Class.forName("com.mysql.cj.jdbc.Driver")
+      connection = DriverManager.getConnection(MYSQL_URL, MYSQL_USER, MYSQL_PASSWORD)
+      connection.setAutoCommit(false)
+
+      pstmt = connection.prepareStatement(s"DELETE FROM $TARGET_TABLE WHERE stat_date = ?")
+      pstmt.setDate(1, statDate)
+      val deletedCount = pstmt.executeUpdate()
+      pstmt.close()
+
+      pstmt = connection.prepareStatement(
+        s"""
+           |INSERT INTO $TARGET_TABLE (device_id, stat_date, avg_temp, max_vibration, avg_current, avg_pressure)
+           |SELECT device_id, stat_date, avg_temp, max_vibration, avg_current, avg_pressure
+           |FROM $STAGING_TABLE
+         """.stripMargin)
+      val insertedCount = pstmt.executeUpdate()
+      pstmt.close()
+
+      connection.commit()
+      logger.info(s"Replaced $deletedCount old records with $insertedCount records for $statDate")
+    } catch {
+      case e: Exception =>
+        if (connection != null) {
+          try connection.rollback() catch { case re: Exception => logger.error("Rollback failed", re) }
+        }
+        logger.error(s"Failed to swap daily stats for $statDate", e)
+        throw e
+    } finally {
+      if (pstmt != null) pstmt.close()
+      if (connection != null) connection.close()
+    }
   }
 }

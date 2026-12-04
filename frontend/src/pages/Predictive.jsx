@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react'
 import HealthPieChart from '../components/HealthPieChart'
 import RulTable from '../components/RulTable'
 import DeviceHistoryChart from '../components/DeviceHistoryChart'
-import { getDevicesLatest, getDevicesInfo, getDeviceRul } from '../api/client'
+import { getDevicesLatest, getDevicesInfo, getAllDevicesRul } from '../api/client'
 import './Predictive.css'
 
 const Predictive = () => {
@@ -13,19 +13,15 @@ const Predictive = () => {
 
   const fetchData = async () => {
     try {
-      const [latestRes, infoRes] = await Promise.all([
+      // 一次批量请求拿到所有设备的 RUL，避免 100 台设备逐台请求
+      const [latestRes, infoRes, rulRes] = await Promise.all([
         getDevicesLatest(),
-        getDevicesInfo()
+        getDevicesInfo(),
+        getAllDevicesRul()
       ])
       setDevicesLatest(latestRes.data || [])
       setDevicesInfo(infoRes.data || [])
-      
-      // 获取所有设备的RUL（并发请求）
-      const devices = infoRes.data || []
-      const rulPromises = devices.map(device => getDeviceRul(device.deviceId).catch(() => ({ data: null })))
-      const rulResults = await Promise.all(rulPromises)
-      const rulList = rulResults.map(res => res.data).filter(d => d !== null)
-      setRulData(rulList)
+      setRulData(rulRes.data || [])
     } catch (error) {
       console.error('获取预测数据失败', error)
     } finally {

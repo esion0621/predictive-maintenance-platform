@@ -1,29 +1,54 @@
 package com.predict
 
-import java.sql.{Connection, DriverManager, PreparedStatement}
+import java.sql.{Connection, DriverManager, PreparedStatement, SQLException}
 import java.time.{LocalDate, LocalDateTime}
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
-import org.apache.spark.sql.functions.{avg, col, current_date, datediff, lit, max, when}
 import org.apache.spark.ml.classification.{RandomForestClassificationModel, RandomForestClassifier}
 import org.apache.spark.ml.evaluation.{MulticlassClassificationEvaluator, RegressionEvaluator}
-import org.apache.spark.ml.feature.VectorAssembler
+import org.apache.spark.ml.feature.{StandardScaler, StandardScalerModel, VectorAssembler}
 import org.apache.spark.ml.regression.{GBTRegressionModel, GBTRegressor}
 import org.apache.spark.ml.{Pipeline, PipelineModel}
+import org.apache.spark.mllib.evaluation.MulticlassMetrics
 import org.apache.spark.sql.{DataFrame, SparkSession}
 import org.apache.spark.sql.functions._
 import com.predict.utils.{HdfsUtils, ModelExportUtils}
 import org.slf4j.LoggerFactory
 
+/**
+ * 离线训练：
+ * - 异常检测（随机森林）：按 30s/10s 滑动窗口聚合特征（与 Flink FeatureExtractor 同口径），
+ *   标签来自生产者写入的故障注入标记 is_abnormal；导出 JSON + scaler 到 HDFS 并更新索引，供 Flink 热加载。
+ * - 剩余寿命（GBDT）：仅作为离线评估产物写入 MySQL，不进入实时链路（实时侧的 RUL 由后端按设计寿命规则计算）。
+ *
+ * 凭据从环境变量读取（MYSQL_HOST / MYSQL_USER / MYSQL_PASSWORD）。
+ */
 object ModelTrainingJob {
 
   private val logger = LoggerFactory.getLogger(this.getClass)
 
-  val HDFS_DATA_BASE = "hdfs://master:9000/data/history/sensor"
-  val HDFS_MODEL_BASE = "hdfs://master:9000/models"
-  val MYSQL_URL = "jdbc:mysql://master:3306/predictive_maintenance?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=utf-8"
-  val MYSQL_USER = "root"
-  val MYSQL_PASSWORD = ""
+  private def env(key: String, default: String): String =
+    Option(sys.env.get(key)).flatten.filter(_.trim.nonEmpty).getOrElse(default)
+
+  val HDFS_DATA_BASE = env("HDFS_DATA_BASE", "hdfs://master:9000/data/history/sensor")
+  val HDFS_MODEL_BASE = env("HDFS_MODEL_BASE", "hdfs://master:9000/models")
+  val MYSQL_URL = s"jdbc:mysql://${env("MYSQL_HOST", "master")}:3306/predictive_maintenance?useSSL=false&serverTimezone=Asia/Shanghai&characterEncoding=utf-8"
+  val MYSQL_USER = env("MYSQL_USER", "root")
+  val MYSQL_PASSWORD = env("MYSQL_PASSWORD", "")
+
+  /** 参与训练的 HDFS 天数（含昨天） */
+  val TRAINING_DAYS = env("TRAINING_DAYS", "3").toInt
+
+  // 窗口定义必须与 flink-job 的 JobConfig 完全一致
+  val WINDOW_SIZE_MS = 30000L
+  val WINDOW_SLIDE_MS = 10000L
+  /** 窗口内异常点占比达到该阈值即标记为异常窗口 */
+  val ABNORMAL_WINDOW_RATIO = 0.3
+
+  // 模型更新判据：相对提升阈值 + 绝对提升阈值，两者取大
+  val REL_IMPROVEMENT_THRESHOLD = 0.02
+  val ABS_IMPROVEMENT_THRESHOLD_F1 = 0.005
+  val ABS_IMPROVEMENT_THRESHOLD_RMSE_DAYS = 1.0
 
   val featureCols = Array(
     "avg_temp", "max_vibration", "current_variance", "pressure_change_rate"
@@ -40,15 +65,15 @@ object ModelTrainingJob {
 
     try {
       val endDate = LocalDate.now().minusDays(1)
-      val startDate = endDate.minusDays(6)
-      logger.info(s"Training data range: $startDate to $endDate")
+      val startDate = endDate.minusDays(TRAINING_DAYS - 1L)
+      logger.info(s"Training data range: $startDate to $endDate ($TRAINING_DAYS days)")
 
       val df = readHistoricalData(spark, startDate, endDate)
       if (df.isEmpty) {
         logger.error("No historical data found. Exiting.")
         sys.exit(1)
       }
-      logger.info(s"Loaded ${df.count()} records.")
+      logger.info(s"Loaded ${df.count()} raw records.")
 
       val featureDF = engineerFeatures(df)
       featureDF.cache()
@@ -66,38 +91,43 @@ object ModelTrainingJob {
 
       // 训练异常检测模型
       logger.info("Training anomaly detection model (Random Forest)...")
-      val (anomalyModel, anomalyMetrics) = trainAnomalyDetectionModel(labeledDF)
+      val (anomalyModel, anomalyScaler, anomalyMetrics) = trainAnomalyDetectionModel(labeledDF)
 
-      // 训练RUL模型
-      logger.info("Training RUL prediction model (GBDT)...")
+      // 训练RUL模型（离线评估用）
+      logger.info("Training RUL prediction model (GBDT, offline evaluation only)...")
       val (rulModel, rulMetrics) = trainRulModel(labeledDF)
 
-      // 获取上一版本指标
-      val prevAnomalyMetrics = getPreviousModelMetrics("anomaly")
-      val prevRulMetrics = getPreviousModelMetrics("rul")
+      // 与"当前活跃模型"的指标比较，决定是否发布
+      val prevAnomalyMetrics = getActiveModelMetrics("anomaly")
+      val prevRulMetrics = getActiveModelMetrics("rul")
 
-      val anomalyImproved = shouldUpdateModel(anomalyMetrics.accuracy, prevAnomalyMetrics.accuracy, isLowerBetter = false)
-      val rulImproved = shouldUpdateModel(rulMetrics.rmse, prevRulMetrics.rmse, isLowerBetter = true)
+      val anomalyImproved = shouldUpdateModel(anomalyMetrics.f1Score, prevAnomalyMetrics.f1Score, isLowerBetter = false, ABS_IMPROVEMENT_THRESHOLD_F1)
+      val rulImproved = shouldUpdateModel(rulMetrics.rmse, prevRulMetrics.rmse, isLowerBetter = true, ABS_IMPROVEMENT_THRESHOLD_RMSE_DAYS)
 
+      if (!anomalyImproved) {
+        logger.warn(s"Anomaly model NOT published: anomaly-class F1 ${anomalyMetrics.f1Score} did not improve enough over active model (${prevAnomalyMetrics.f1Score})")
+      }
+      if (!rulImproved) {
+        logger.warn(s"RUL model NOT published: RMSE ${rulMetrics.rmse} did not improve enough over active model (${prevRulMetrics.rmse})")
+      }
       if (!anomalyImproved && !rulImproved) {
-        logger.warn("No improvement over previous models. Skipping model update.")
+        logger.warn("No model improved. Skipping model update.")
         sys.exit(0)
       }
 
       val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
 
       if (anomalyImproved) {
-        val anomalyJsonPath = ModelExportUtils.exportRandomForestToJson(anomalyModel, labeledDF, timestamp, HDFS_MODEL_BASE)
+        val anomalyJsonPath = ModelExportUtils.exportRandomForestToJson(anomalyModel, anomalyScaler, timestamp, HDFS_MODEL_BASE)
         updateModelMetadata("anomaly", timestamp, anomalyJsonPath, anomalyMetrics, spark)
         updateModelIndex("anomaly", anomalyJsonPath)
-        logger.info(s"Anomaly model exported (accuracy=${anomalyMetrics.accuracy})")
+        logger.info(s"Anomaly model exported (accuracy=${anomalyMetrics.accuracy}, f1=${anomalyMetrics.f1Score})")
       }
 
       if (rulImproved) {
-        val rulJsonPath = ModelExportUtils.exportGbtToJson(rulModel, labeledDF, timestamp, HDFS_MODEL_BASE)
+        val rulJsonPath = ModelExportUtils.exportGbtToJson(rulModel, timestamp, HDFS_MODEL_BASE)
         updateModelMetadata("rul", timestamp, rulJsonPath, rulMetrics, spark)
-        updateModelIndex("rul", rulJsonPath)
-        logger.info(s"RUL model exported (rmse=${rulMetrics.rmse})")
+        logger.info(s"RUL model exported for offline evaluation (rmse=${rulMetrics.rmse}); real-time RUL is rule-based in the backend")
       }
 
       logger.info("Model training job completed successfully.")
@@ -117,24 +147,44 @@ object ModelTrainingJob {
   }
 
   /**
-   * 按设备+天聚合特征，每个设备每天1条记录，7天=7条/设备
-   * 比之前全量聚合样本量提升7倍，且能捕捉日间趋势
+   * 与 Flink FeatureExtractor 完全一致的滑动窗口特征：
+   * - windowEnd 对齐到 WINDOW_SLIDE_MS，窗口为 [windowEnd - WINDOW_SIZE_MS, windowEnd] 两端闭区间；
+   * - avg_temp = 窗口平均温度，max_vibration = 窗口最大振动，
+   *   current_variance = 窗口内电流的总体方差，pressure_change_rate = 窗口末条压力 - 窗口首条压力（按时间戳）；
+   * - abnormal_ratio = 窗口内故障注入标记为真的点占比（用于打标签，不作为模型输入）。
    */
   def engineerFeatures(df: DataFrame): DataFrame = {
-    df.withColumn("day", to_date(from_unixtime(col("timestamp") / 1000)))
-      .groupBy("deviceId", "day")
+    val hasAbnormalFlag = df.schema.fieldNames.contains("isAbnormal")
+    if (!hasAbnormalFlag) {
+      logger.warn("Historical data has no isAbnormal column; all windows will be labelled 0. Re-generate data with the updated producer.")
+    }
+
+    val baseEnd = (floor(col("timestamp") / WINDOW_SLIDE_MS).cast("long") + lit(1L)) * lit(WINDOW_SLIDE_MS)
+    val exploded = df
+      .withColumn("base_end", baseEnd)
+      .withColumn("end_offset", explode(array(lit(0L), lit(WINDOW_SLIDE_MS), lit(2 * WINDOW_SLIDE_MS), lit(WINDOW_SIZE_MS))))
+      .withColumn("window_end", col("base_end") + col("end_offset"))
+      .where(col("window_end") >= col("timestamp") && col("window_end") - lit(WINDOW_SIZE_MS) <= col("timestamp"))
+
+    val abnormalFlag = if (hasAbnormalFlag) when(col("isAbnormal"), 1.0).otherwise(0.0) else lit(0.0)
+
+    exploded
+      .groupBy("deviceId", "window_end")
       .agg(
         avg("temperature").alias("avg_temp"),
         max("vibration").alias("max_vibration"),
         var_pop("current").alias("current_variance"),
-        (max("pressure") - min("pressure")).alias("pressure_change_rate")
+        min(struct(col("timestamp"), col("pressure"))).getField("pressure").alias("first_pressure"),
+        max(struct(col("timestamp"), col("pressure"))).getField("pressure").alias("last_pressure"),
+        avg(abnormalFlag).alias("abnormal_ratio")
       )
-      .drop("day")
+      .withColumn("pressure_change_rate", col("last_pressure") - col("first_pressure"))
+      .drop("first_pressure", "last_pressure")
   }
 
   /**
-   * 多条件组合标签 + RUL异常惩罚
-   * 标签不再依赖单一老化因子，而是多指标组合判断
+   * 标签 = 窗口内故障注入点占比 >= ABNORMAL_WINDOW_RATIO（真值来自生产者，不再是四个特征的阈值函数）。
+   * RUL = 设计寿命 - 已服役天数 - 异常惩罚（按窗口日期计算），作为 GBT 离线评估的目标值。
    */
   def buildLabels(df: DataFrame)(implicit spark: SparkSession): DataFrame = {
     val deviceInfoDF = spark.read
@@ -144,45 +194,21 @@ object ModelTrainingJob {
       .option("user", MYSQL_USER)
       .option("password", MYSQL_PASSWORD)
       .load()
-      .select(col("device_id").alias("deviceId"), col("install_date"))
+      .select(col("device_id").alias("deviceId"), col("install_date"), col("design_life_days"))
 
     val withDeviceInfo = df.join(deviceInfoDF, Seq("deviceId"), "left_outer")
+      .withColumn("days_in_service", datediff(to_date(from_unixtime(col("window_end") / 1000)), col("install_date")))
 
-    val withAge = withDeviceInfo
-      .withColumn("days_in_service", datediff(current_date(), col("install_date")))
-      .withColumn("aging_factor", when(col("days_in_service") > 365, 1.0)
-        .otherwise(col("days_in_service") / 365))
-
-    // 多条件组合标签：需要多个指标同时异常才标记，减少误标
-    val withLabel = withAge
-      .withColumn("label",
-        when(
-          // 条件1: 温度偏高 + 振动偏大（机械过热）
-          (col("avg_temp") > 75 && col("max_vibration") > 2.0) ||
-          // 条件2: 电流方差大 + 压力变化大（电气不稳定）
-          (col("current_variance") > 0.8 && abs(col("pressure_change_rate")) > 8) ||
-          // 条件3: 温度极高（无论其他指标）
-          (col("avg_temp") > 90) ||
-          // 条件4: 振动极大（无论其他指标）
-          (col("max_vibration") > 5.0) ||
-          // 条件5: 老化设备 + 多指标轻微异常（需同时满足3个）
-          (col("aging_factor") > 0.7 &&
-            col("avg_temp") > 65 && col("max_vibration") > 1.2 &&
-            col("current_variance") > 0.3)
-        , 1).otherwise(0)
-      )
-
-    // RUL = 基础RUL - 异常惩罚
-    val baseRul = when(col("days_in_service") > 365, lit(0))
-      .otherwise(lit(365) - col("days_in_service"))
+    val withLabel = withDeviceInfo
+      .withColumn("label", when(col("abnormal_ratio") >= ABNORMAL_WINDOW_RATIO, 1).otherwise(0))
 
     val anomalyPenalty = when(col("label") === 1,
       lit(-1) * (col("avg_temp") / 100 + col("max_vibration") / 10 +
-            col("current_variance") + abs(col("pressure_change_rate")) / 20)
+        col("current_variance") + abs(col("pressure_change_rate")) / 20)
     ).otherwise(lit(0))
 
     val withRul = withLabel
-      .withColumn("rul", greatest(baseRul + anomalyPenalty, lit(0)))
+      .withColumn("rul", greatest(col("design_life_days") - col("days_in_service") + anomalyPenalty, lit(0)))
 
     withRul.select(
       col("deviceId"),
@@ -191,32 +217,64 @@ object ModelTrainingJob {
     )
   }
 
-  def trainAnomalyDetectionModel(df: DataFrame): (RandomForestClassificationModel, ModelMetrics) = {
-    val assembler = new VectorAssembler()
-      .setInputCols(featureCols)
-      .setOutputCol("features")
+  /** 按 deviceId 分组切分，避免同一设备的数据同时进入训练集与测试集（设备级泄漏）。 */
+  def splitByDevice(df: DataFrame, seed: Long): (DataFrame, DataFrame) = {
+    val devices = df.select("deviceId").distinct().withColumn("grp", (rand(seed) * 100).cast("int"))
+    val trainDevices = devices.where(col("grp") < 80).select("deviceId")
+    val testDevices = devices.where(col("grp") >= 80).select("deviceId")
+    (df.join(broadcast(trainDevices), Seq("deviceId")), df.join(broadcast(testDevices), Seq("deviceId")))
+  }
 
-    val classifier = new RandomForestClassifier()
-      .setLabelCol("label")
-      .setFeaturesCol("features")
-      .setNumTrees(50)
-      .setMaxDepth(10)
-      .setSeed(42)
-
-    val pipeline = new Pipeline().setStages(Array(assembler, classifier))
-    val Array(trainData, testData) = df.randomSplit(Array(0.8, 0.2), seed = 42)
-
-    val model = pipeline.fit(trainData)
-    val predictions = model.transform(testData)
+  /** @return (accuracy, 异常类 F1)。Spark 内置的 f1 是加权 F1，这里按 label=1 单独计算。 */
+  def classificationMetrics(predictions: DataFrame): (Double, Double) = {
+    val spark = predictions.sparkSession
+    import spark.implicits._
 
     val evaluator = new MulticlassClassificationEvaluator()
       .setLabelCol("label")
       .setPredictionCol("prediction")
     val accuracy = evaluator.setMetricName("accuracy").evaluate(predictions)
-    val f1 = evaluator.setMetricName("f1").evaluate(predictions)
 
-    val rfModel = model.stages(1).asInstanceOf[RandomForestClassificationModel]
-    (rfModel, ModelMetrics(rmse = 0.0, accuracy = accuracy, f1Score = f1))
+    val scoreAndLabels = predictions
+      .select(col("prediction").cast("double"), col("label").cast("double"))
+      .as[(Double, Double)]
+      .rdd
+    val metrics = new MulticlassMetrics(scoreAndLabels)
+    val precision = metrics.precision(1.0)
+    val recall = metrics.recall(1.0)
+    val f1 = if (precision + recall > 0) 2 * precision * recall / (precision + recall) else 0.0
+    (accuracy, f1)
+  }
+
+  /** Pipeline: VectorAssembler -> StandardScaler -> RandomForest。导出的 scaler 就是这里 fit 出来的模型。 */
+  def trainAnomalyDetectionModel(df: DataFrame): (RandomForestClassificationModel, StandardScalerModel, ModelMetrics) = {
+    val assembler = new VectorAssembler()
+      .setInputCols(featureCols)
+      .setOutputCol("features")
+
+    val scaler = new StandardScaler()
+      .setInputCol("features")
+      .setOutputCol("scaledFeatures")
+      .setWithMean(true)
+      .setWithStd(true)
+
+    val classifier = new RandomForestClassifier()
+      .setLabelCol("label")
+      .setFeaturesCol("scaledFeatures")
+      .setNumTrees(50)
+      .setMaxDepth(10)
+      .setSeed(42)
+
+    val pipeline = new Pipeline().setStages(Array(assembler, scaler, classifier))
+    val (trainData, testData) = splitByDevice(df, seed = 42)
+
+    val model = pipeline.fit(trainData)
+    val predictions = model.transform(testData)
+    val (accuracy, f1) = classificationMetrics(predictions)
+
+    val scalerModel = model.stages(1).asInstanceOf[StandardScalerModel]
+    val rfModel = model.stages(2).asInstanceOf[RandomForestClassificationModel]
+    (rfModel, scalerModel, ModelMetrics(rmse = 0.0, accuracy = accuracy, f1Score = f1))
   }
 
   def trainRulModel(df: DataFrame): (GBTRegressionModel, ModelMetrics) = {
@@ -232,7 +290,7 @@ object ModelTrainingJob {
       .setSeed(42)
 
     val pipeline = new Pipeline().setStages(Array(assembler, gbt))
-    val Array(trainData, testData) = df.randomSplit(Array(0.8, 0.2), seed = 42)
+    val (trainData, testData) = splitByDevice(df, seed = 42)
 
     val model = pipeline.fit(trainData)
     val predictions = model.transform(testData)
@@ -247,21 +305,23 @@ object ModelTrainingJob {
     (gbtModel, ModelMetrics(rmse = rmse, accuracy = 0.0, f1Score = 0.0))
   }
 
-  def getPreviousModelMetrics(modelType: String): ModelMetrics = {
+  /** 当前活跃模型的指标；没有活跃模型时返回"必然被超越"的基线。 */
+  def getActiveModelMetrics(modelType: String): ModelMetrics = {
     var connection: Connection = null
     var pstmt: PreparedStatement = null
     var rs: java.sql.ResultSet = null
     try {
       Class.forName("com.mysql.cj.jdbc.Driver")
       connection = DriverManager.getConnection(MYSQL_URL, MYSQL_USER, MYSQL_PASSWORD)
-      val sql = """
-        SELECT m.accuracy, m.f1_score, m.rmse
-        FROM model_metrics m
-        JOIN model_version v ON m.model_id = v.model_id
-        WHERE v.model_type = ? AND v.is_active = 0
-        ORDER BY v.create_time DESC
-        LIMIT 1
-      """
+      val sql =
+        """
+          |SELECT m.accuracy, m.f1_score, m.rmse
+          |FROM model_version v
+          |JOIN model_metrics m ON m.model_id = v.model_id
+          |WHERE v.model_type = ? AND v.is_active = 1
+          |ORDER BY v.create_time DESC
+          |LIMIT 1
+        """.stripMargin
       pstmt = connection.prepareStatement(sql)
       pstmt.setString(1, modelType)
       rs = pstmt.executeQuery()
@@ -276,7 +336,7 @@ object ModelTrainingJob {
       }
     } catch {
       case e: Exception =>
-        logger.warn(s"Failed to get previous metrics for $modelType", e)
+        logger.warn(s"Failed to get active model metrics for $modelType", e)
         ModelMetrics(rmse = Double.MaxValue, accuracy = 0.0, f1Score = 0.0)
     } finally {
       if (rs != null) rs.close()
@@ -286,17 +346,15 @@ object ModelTrainingJob {
   }
 
   /**
-   * 模型更新阈值从5%调整为2%
-   * 5%门槛对准确率偏高（0.90→0.945才算改善），2%更合理
+   * 发布判据：提升量 >= max(相对阈值 * |旧指标|, 绝对阈值)。
+   * 指标持平或变差（delta <= 0）一律不发布；首次训练时旧指标为 0 / Double.MaxValue，必然发布。
    */
-  def shouldUpdateModel(current: Double, previous: Double, isLowerBetter: Boolean): Boolean = {
-    if (isLowerBetter) {
-      current < previous * 0.98
-    } else {
-      current > previous * 1.02
-    }
+  def shouldUpdateModel(current: Double, previous: Double, isLowerBetter: Boolean, absThreshold: Double): Boolean = {
+    val delta = if (isLowerBetter) previous - current else current - previous
+    delta >= math.max(REL_IMPROVEMENT_THRESHOLD * math.abs(previous), absThreshold)
   }
 
+  /** 单事务内：插入新版本(inactive) -> 停用同类型旧版本 -> 激活新版本 -> 写指标。失败整体回滚。 */
   def updateModelMetadata(modelType: String, version: String, modelPath: String, metrics: ModelMetrics, spark: SparkSession): Unit = {
     var connection: Connection = null
     var pstmt: PreparedStatement = null
@@ -304,14 +362,9 @@ object ModelTrainingJob {
     try {
       Class.forName("com.mysql.cj.jdbc.Driver")
       connection = DriverManager.getConnection(MYSQL_URL, MYSQL_USER, MYSQL_PASSWORD)
+      connection.setAutoCommit(false)
 
-      val deactivateSql = "UPDATE model_version SET is_active = 0 WHERE model_type = ?"
-      pstmt = connection.prepareStatement(deactivateSql)
-      pstmt.setString(1, modelType)
-      pstmt.executeUpdate()
-      pstmt.close()
-
-      val insertSql = "INSERT INTO model_version (model_type, version, hdfs_path, create_time, is_active) VALUES (?, ?, ?, ?, 1)"
+      val insertSql = "INSERT INTO model_version (model_type, version, hdfs_path, create_time, is_active) VALUES (?, ?, ?, ?, 0)"
       pstmt = connection.prepareStatement(insertSql, java.sql.Statement.RETURN_GENERATED_KEYS)
       pstmt.setString(1, modelType)
       pstmt.setString(2, version)
@@ -324,6 +377,18 @@ object ModelTrainingJob {
       if (rs.next()) modelId = rs.getInt(1)
       pstmt.close()
 
+      val deactivateSql = "UPDATE model_version SET is_active = 0 WHERE model_type = ?"
+      pstmt = connection.prepareStatement(deactivateSql)
+      pstmt.setString(1, modelType)
+      pstmt.executeUpdate()
+      pstmt.close()
+
+      val activateSql = "UPDATE model_version SET is_active = 1 WHERE model_id = ?"
+      pstmt = connection.prepareStatement(activateSql)
+      pstmt.setInt(1, modelId)
+      pstmt.executeUpdate()
+      pstmt.close()
+
       val metricsSql = "INSERT INTO model_metrics (model_id, rmse, accuracy, f1_score, created_at) VALUES (?, ?, ?, ?, ?)"
       metricsPstmt = connection.prepareStatement(metricsSql)
       metricsPstmt.setInt(1, modelId)
@@ -333,9 +398,13 @@ object ModelTrainingJob {
       metricsPstmt.setTimestamp(5, java.sql.Timestamp.valueOf(LocalDateTime.now()))
       metricsPstmt.executeUpdate()
 
-      logger.info(s"Model metadata updated for $modelType, version: $version")
+      connection.commit()
+      logger.info(s"Model metadata updated for $modelType, version: $version (model_id=$modelId)")
     } catch {
       case e: Exception =>
+        if (connection != null) {
+          try connection.rollback() catch { case re: SQLException => logger.error("Rollback failed", re) }
+        }
         logger.error("Failed to update model metadata", e)
         throw e
     } finally {
@@ -345,16 +414,20 @@ object ModelTrainingJob {
     }
   }
 
+  /** 先写临时文件再 rename，避免 Flink 读到半截内容。 */
   def updateModelIndex(modelType: String, modelJsonPath: String): Unit = {
     val indexFile = s"$HDFS_MODEL_BASE/${modelType}_current_version.txt"
     val fs = HdfsUtils.getFileSystem
-    val path = new org.apache.hadoop.fs.Path(indexFile)
-    val outputStream = fs.create(path, true)
-    outputStream.writeBytes(modelJsonPath)
+    val target = new org.apache.hadoop.fs.Path(indexFile)
+    val tmp = new org.apache.hadoop.fs.Path(indexFile + ".tmp")
+    val outputStream = fs.create(tmp, true)
+    outputStream.write(modelJsonPath.getBytes("UTF-8"))
     outputStream.close()
+    if (!fs.rename(tmp, target)) {
+      throw new IllegalStateException(s"Failed to rename $tmp to $target")
+    }
     logger.info(s"Updated model index: $indexFile -> $modelJsonPath")
   }
 
   case class ModelMetrics(rmse: Double, accuracy: Double, f1Score: Double)
 }
-

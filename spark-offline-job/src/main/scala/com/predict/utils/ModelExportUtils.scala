@@ -1,10 +1,10 @@
 package com.predict.utils
 
+import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.spark.ml.classification.RandomForestClassificationModel
+import org.apache.spark.ml.feature.StandardScalerModel
 import org.apache.spark.ml.regression.GBTRegressionModel
 import org.apache.spark.ml.tree.{ContinuousSplit, InternalNode, LeafNode, Node}
-import org.apache.spark.sql.DataFrame
-import org.apache.spark.sql.functions._
 import org.json4s._
 import org.json4s.jackson.Serialization
 import org.slf4j.LoggerFactory
@@ -14,11 +14,14 @@ object ModelExportUtils {
   private val logger = LoggerFactory.getLogger(this.getClass)
   implicit val formats: Formats = Serialization.formats(NoTypeHints)
 
-  def exportRandomForestToJson(model: RandomForestClassificationModel, df: DataFrame, version: String, outputBaseDir: String): String = {
-    val featureCols = Array("avg_temp", "max_vibration", "current_variance", "pressure_change_rate")
+  private val featureCols = Array("avg_temp", "max_vibration", "current_variance", "pressure_change_rate")
 
-    val (mean, std) = calculateMeanStd(df, featureCols)
-
+  /**
+   * 导出随机森林 JSON。scaler 必须是训练 Pipeline 中实际 fit 出来的 StandardScalerModel，
+   * Flink 侧推理时按同一份 mean/std 做标准化。
+   */
+  def exportRandomForestToJson(model: RandomForestClassificationModel, scaler: StandardScalerModel,
+                               version: String, outputBaseDir: String): String = {
     val numClasses = model.numClasses
     val treesData = model.trees.map { tree =>
       flattenClassificationTree(tree.rootNode, numClasses)
@@ -28,21 +31,19 @@ object ModelExportUtils {
       "model_type" -> "random_forest",
       "version" -> version,
       "n_features" -> featureCols.length,
-      "scaler" -> Map("mean" -> mean, "scale" -> std),
+      "scaler" -> Map("mean" -> scaler.mean.toArray, "scale" -> scaler.std.toArray),
       "trees" -> treesData
     )
 
     val jsonString = Serialization.write(modelData)
     val outputPath = s"$outputBaseDir/anomaly/json/model_$version.json"
     writeToHdfs(outputPath, jsonString)
+    logger.info(s"Exported model scaler: mean=${scaler.mean.toArray.toSeq}, std=${scaler.std.toArray.toSeq}")
     outputPath
   }
 
-  def exportGbtToJson(model: GBTRegressionModel, df: DataFrame, version: String, outputBaseDir: String): String = {
-    val featureCols = Array("avg_temp", "max_vibration", "current_variance", "pressure_change_rate")
-
-    val (mean, std) = calculateMeanStd(df, featureCols)
-
+  /** GBT 仅用于离线评估，不进入 Flink 实时链路；不写 scaler（无人加载）。 */
+  def exportGbtToJson(model: GBTRegressionModel, version: String, outputBaseDir: String): String = {
     val treesData = model.trees.map { tree =>
       flattenRegressionTree(tree.rootNode)
     }
@@ -51,7 +52,6 @@ object ModelExportUtils {
       "model_type" -> "gbt_regression",
       "version" -> version,
       "n_features" -> featureCols.length,
-      "scaler" -> Map("mean" -> mean, "scale" -> std),
       "trees" -> treesData
     )
 
@@ -59,16 +59,6 @@ object ModelExportUtils {
     val outputPath = s"$outputBaseDir/rul/json/model_$version.json"
     writeToHdfs(outputPath, jsonString)
     outputPath
-  }
-
-  private def calculateMeanStd(df: DataFrame, featureCols: Array[String]): (Array[Double], Array[Double]) = {
-    val stats = df.select(featureCols.map(c => org.apache.spark.sql.functions.stddev_pop(c).alias(s"${c}_std")): _*)
-      .crossJoin(df.select(featureCols.map(c => org.apache.spark.sql.functions.avg(c).alias(s"${c}_mean")): _*))
-      .first()
-
-    val mean = featureCols.map(c => stats.getDouble(stats.fieldIndex(s"${c}_mean")))
-    val std = featureCols.map(c => stats.getDouble(stats.fieldIndex(s"${c}_std")))
-    (mean, std)
   }
 
   private def flattenClassificationTree(rootNode: Node, numClasses: Int): Map[String, Any] = {
@@ -174,12 +164,11 @@ object ModelExportUtils {
   }
 
   private def writeToHdfs(path: String, content: String): Unit = {
-    val fs = HdfsUtils.getFileSystem
-    val outputPath = new org.apache.hadoop.fs.Path(path)
+    val fs: FileSystem = HdfsUtils.getFileSystem
+    val outputPath = new Path(path)
     val outputStream = fs.create(outputPath, true)
     outputStream.write(content.getBytes("UTF-8"))
     outputStream.close()
     logger.info(s"JSON model written to $path")
   }
 }
-

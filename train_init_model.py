@@ -1,196 +1,56 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-模型训练脚本（状态机 + 故障驱动标签版）
-- 复用生产者 DeviceState 状态机生成训练数据，保证训练/实时数据分布一致
-- 标签由故障模式驱动（ground truth），不再硬编码 if-else
-- 窗口内 ≥30% 异常点则标记为异常窗口
+初始模型训练脚本（状态机 + 故障驱动标签版）
+用途：在集群刚搭好、HDFS 还没有历史数据时，用一个可用的模型把 Flink 作业跑起来。
+之后的模型迭代走 Spark ModelTrainingJob（真实 HDFS 数据 + 同口径窗口特征）。
+
+- 复用 device_simulator.DeviceState 生成训练数据
+- 标签由故障注入标记 is_abnormal 驱动（ground truth），窗口内 ≥30% 异常点则标记为异常窗口
+- 特征口径与 Flink FeatureExtractor 一致（30s 窗口 / 10s 滑动）
+- 训练/测试按"每台设备内的时间"切分：前 80% 时间段训练，后 20% 测试，避免重叠窗口泄漏
 - class_weight='balanced' 自动平衡样本
-- 训练后打印分类报告验证指标
+- 导出 JSON（含 StandardScaler 的 mean/scale），供 Flink RandomForestModel 加载
+
+连接信息从环境变量读取：MYSQL_HOST / MYSQL_USER / MYSQL_PASSWORD
 """
 
 import json
+import os
 import random
 import numpy as np
-import os
 from datetime import datetime
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import classification_report
 import pymysql
 
+from device_simulator import DeviceState
+
+
+def env(key, default=''):
+    value = os.environ.get(key, '').strip()
+    return value if value else default
+
+
 # ==================== 配置 ====================
 MYSQL_CONFIG = {
-    'host': 'master',
-    'user': 'root',
-    'password': '',
+    'host': env('MYSQL_HOST', 'master'),
+    'user': env('MYSQL_USER', 'root'),
+    'password': env('MYSQL_PASSWORD'),
     'database': 'predictive_maintenance'
 }
-OUTPUT_DIR = '/home/hadoop/tmp'
+OUTPUT_DIR = env('MODEL_OUTPUT_DIR', '/home/hadoop/tmp')
 MODEL_TYPE = 'anomaly'
-WINDOW_SIZE_SEC = 30
-WINDOW_SLIDE_SEC = 10
+WINDOW_SIZE_SEC = 30       # 与 flink-job JobConfig.WINDOW_SIZE_MS 一致
+WINDOW_SLIDE_SEC = 10      # 与 flink-job JobConfig.WINDOW_SLIDE_MS 一致
 DAYS_BACK = 7
-ABNORMAL_WINDOW_RATIO = 0.3  # 窗口内异常点占比阈值
+ABNORMAL_WINDOW_RATIO = 0.3  # 窗口内异常点占比阈值（与 ModelTrainingJob 一致）
+TRAIN_RATIO = 0.8            # 每台设备前 80% 时间段做训练，后 20% 做测试
 # =============================================
 
 random.seed(42)
 np.random.seed(42)
-
-# ==================== 复用生产者状态机 ====================
-# 健康基线
-BASE_TEMP = 45.0
-BASE_VIB = 0.5
-BASE_CURR = 1.5
-BASE_PRES = 100.0
-
-LIMITS = {
-    'temperature': (20, 150),
-    'vibration': (0.1, 10),
-    'current': (0.5, 5),
-    'pressure': (80, 130)
-}
-
-FAULT_PROB_R1 = 0.01
-FAULT_PROB_R2 = 0.01
-FAULT_PROB_R3 = 0.005
-FAULT_PROB_COMBO = 0.005
-
-
-class DeviceState:
-    """设备状态机（与 producer.py 保持一致）"""
-
-    def __init__(self, device_id, install_date):
-        self.device_id = device_id
-        self.install_date = install_date
-        days_in_service = (datetime.now().date() - install_date).days
-        aging = min(1.0, days_in_service / 365)
-        self.prev_temp = BASE_TEMP + aging * random.uniform(0, 10) + random.gauss(0, 2)
-        self.prev_vib = BASE_VIB + aging * random.uniform(0, 0.3) + random.gauss(0, 0.05)
-        self.prev_curr = BASE_CURR + aging * random.uniform(0, 0.5) + random.gauss(0, 0.1)
-        self.prev_pres = BASE_PRES + random.gauss(0, 2)
-        self.fault_mode = None
-        self.fault_remaining = 0
-        self.is_abnormal = False
-
-    def _aging_drift(self):
-        days_in_service = (datetime.now().date() - self.install_date).days
-        aging = min(1.0, days_in_service / 365)
-        return {
-            'temp': aging * 0.01,
-            'vib': aging * 0.002,
-            'curr': aging * 0.003,
-            'pres': 0.0
-        }
-
-    def _mean_revert(self, value, baseline, strength=0.02):
-        return (baseline - value) * strength
-
-    def _clamp(self, value, key):
-        lo, hi = LIMITS[key]
-        return min(max(value, lo), hi)
-
-    def generate(self):
-        if self.fault_mode is None:
-            r = random.random()
-            if r < FAULT_PROB_R1:
-                self.fault_mode = 'R1'
-                self.fault_remaining = random.randint(5, 8)
-            elif r < FAULT_PROB_R1 + FAULT_PROB_R2:
-                self.fault_mode = 'R2'
-                self.fault_remaining = random.randint(3, 5)
-            elif r < FAULT_PROB_R1 + FAULT_PROB_R2 + FAULT_PROB_R3:
-                self.fault_mode = 'R3'
-                self.fault_remaining = random.randint(1, 2)
-            elif r < FAULT_PROB_R1 + FAULT_PROB_R2 + FAULT_PROB_R3 + FAULT_PROB_COMBO:
-                self.fault_mode = 'COMBO'
-                self.fault_remaining = random.randint(5, 10)
-
-        self.is_abnormal = self.fault_mode is not None
-
-        if self.fault_mode == 'R1':
-            temp, vib, curr, pres = self._generate_r1()
-        elif self.fault_mode == 'R2':
-            temp, vib, curr, pres = self._generate_r2()
-        elif self.fault_mode == 'R3':
-            temp, vib, curr, pres = self._generate_r3()
-        elif self.fault_mode == 'COMBO':
-            temp, vib, curr, pres = self._generate_combo()
-        else:
-            temp, vib, curr, pres = self._generate_normal()
-
-        self.prev_temp = temp
-        self.prev_vib = vib
-        self.prev_curr = curr
-        self.prev_pres = pres
-
-        if self.fault_mode is not None:
-            self.fault_remaining -= 1
-            if self.fault_remaining <= 0:
-                self.fault_mode = None
-
-        return temp, vib, curr, pres
-
-    def _generate_normal(self):
-        drift = self._aging_drift()
-        temp = self.prev_temp + random.gauss(0, 0.5) + drift['temp'] + self._mean_revert(self.prev_temp, BASE_TEMP, 0.02)
-        vib = self.prev_vib + random.gauss(0, 0.02) + drift['vib'] + self._mean_revert(self.prev_vib, BASE_VIB, 0.03)
-        curr = self.prev_curr + random.gauss(0, 0.03) + drift['curr'] + self._mean_revert(self.prev_curr, BASE_CURR, 0.03)
-        pres = self.prev_pres + random.gauss(0, 0.3) + self._mean_revert(self.prev_pres, BASE_PRES, 0.02)
-        return (
-            self._clamp(temp, 'temperature'),
-            self._clamp(vib, 'vibration'),
-            self._clamp(curr, 'current'),
-            self._clamp(pres, 'pressure')
-        )
-
-    def _generate_r1(self):
-        temp = self.prev_temp + random.uniform(3, 5)
-        vib = self.prev_vib + random.gauss(0, 0.02)
-        curr = self.prev_curr + random.gauss(0, 0.03)
-        pres = self.prev_pres + random.gauss(0, 0.3)
-        return (
-            self._clamp(temp, 'temperature'),
-            self._clamp(vib, 'vibration'),
-            self._clamp(curr, 'current'),
-            self._clamp(pres, 'pressure')
-        )
-
-    def _generate_r2(self):
-        temp = self.prev_temp + random.gauss(0, 0.5)
-        vib = random.uniform(6, 8)
-        curr = random.uniform(3.8, 4.5)
-        pres = self.prev_pres + random.gauss(0, 0.3)
-        return (
-            self._clamp(temp, 'temperature'),
-            self._clamp(vib, 'vibration'),
-            self._clamp(curr, 'current'),
-            self._clamp(pres, 'pressure')
-        )
-
-    def _generate_r3(self):
-        temp = self.prev_temp + random.gauss(0, 0.5)
-        vib = self.prev_vib + random.gauss(0, 0.02)
-        curr = self.prev_curr + random.gauss(0, 0.03)
-        pres = self.prev_pres - random.uniform(15, 25)
-        return (
-            self._clamp(temp, 'temperature'),
-            self._clamp(vib, 'vibration'),
-            self._clamp(curr, 'current'),
-            self._clamp(pres, 'pressure')
-        )
-
-    def _generate_combo(self):
-        temp = self.prev_temp + random.uniform(2, 4)
-        vib = self.prev_vib + random.uniform(0.3, 0.8)
-        curr = self.prev_curr + random.uniform(0.2, 0.5)
-        pres = self.prev_pres + random.gauss(0, 1.0)
-        return (
-            self._clamp(temp, 'temperature'),
-            self._clamp(vib, 'vibration'),
-            self._clamp(curr, 'current'),
-            self._clamp(pres, 'pressure')
-        )
 
 
 # ==================== 数据生成与特征提取 ====================
@@ -235,7 +95,7 @@ def extract_window_features_and_labels(ts_data):
 
         avg_temp = np.mean(temps)
         max_vib = np.max(vibs)
-        curr_var = np.var(currents)
+        curr_var = np.var(currents)  # 总体方差，与 Flink/Spark 的 var_pop 一致
         press_change_rate = pressures[-1] - pressures[0]
 
         # 故障驱动标签：窗口内异常点占比 ≥ 阈值
@@ -248,17 +108,19 @@ def extract_window_features_and_labels(ts_data):
 
 
 def generate_all_data(devices, days_back):
-    """逐设备生成特征和标签"""
+    """逐设备生成特征和标签；返回 (train_X, train_y, test_X, test_y)，按设备内时间切分"""
     total_seconds = days_back * 24 * 3600
-    X_list = []
-    y_list = []
+    X_train, y_train, X_test, y_test = [], [], [], []
     for device_id, install_date in devices:
         print(f"处理设备 {device_id}...")
         raw_ts = generate_raw_ts(device_id, install_date, total_seconds)
         feats, labs = extract_window_features_and_labels(raw_ts)
-        X_list.extend(feats)
-        y_list.extend(labs)
-    return X_list, y_list
+        split = int(len(feats) * TRAIN_RATIO)
+        X_train.extend(feats[:split])
+        y_train.extend(labs[:split])
+        X_test.extend(feats[split:])
+        y_test.extend(labs[split:])
+    return X_train, y_train, X_test, y_test
 
 
 # ==================== 模型导出 ====================
@@ -277,23 +139,12 @@ def export_model_to_json(model, scaler, output_path):
 
     for tree in model.estimators_:
         tree_obj = tree.tree_
-        feature = tree_obj.feature.tolist()
-        threshold = tree_obj.threshold.tolist()
-        children_left = tree_obj.children_left.tolist()
-        children_right = tree_obj.children_right.tolist()
-        n_node_samples = tree_obj.n_node_samples.tolist()
-        values = []
-        for i in range(tree_obj.node_count):
-            val = tree_obj.value[i][0].tolist()
-            values.append(val)
-
         tree_data = {
-            'feature': feature,
-            'threshold': threshold,
-            'children_left': children_left,
-            'children_right': children_right,
-            'value': values,
-            'n_node_samples': n_node_samples
+            'feature': tree_obj.feature.tolist(),
+            'threshold': tree_obj.threshold.tolist(),
+            'children_left': tree_obj.children_left.tolist(),
+            'children_right': tree_obj.children_right.tolist(),
+            'value': [tree_obj.value[i][0].tolist() for i in range(tree_obj.node_count)]
         }
         model_data['trees'].append(tree_data)
 
@@ -308,25 +159,17 @@ def main():
     devices = get_devices()
     print(f"从MySQL读取到 {len(devices)} 台设备")
 
-    X_list, y_list = generate_all_data(devices, DAYS_BACK)
+    X_train, y_train, X_test, y_test = generate_all_data(devices, DAYS_BACK)
+    X_train = np.array(X_train, dtype=np.float32)
+    y_train = np.array(y_train, dtype=np.int32)
+    X_test = np.array(X_test, dtype=np.float32)
+    y_test = np.array(y_test, dtype=np.int32)
+    print(f"训练窗口样本数: {X_train.shape[0]}, 测试窗口样本数: {X_test.shape[0]}, 训练集异常比例: {y_train.mean():.2%}")
 
-    X = np.array(X_list, dtype=np.float32)
-    y = np.array(y_list, dtype=np.int32)
-    abnormal_ratio = y.mean()
-    print(f"生成窗口样本数: {X.shape[0]}, 异常比例: {abnormal_ratio:.2%}")
-
-    if abnormal_ratio < 0.01:
+    if y_train.mean() < 0.01:
         print("警告: 异常样本比例过低 (<1%)，模型可能无法有效学习异常模式")
 
-    # 划分训练集和测试集
-    indices = np.arange(len(X))
-    np.random.shuffle(indices)
-    split = int(len(X) * 0.8)
-    train_idx, test_idx = indices[:split], indices[split:]
-    X_train, X_test = X[train_idx], X[test_idx]
-    y_train, y_test = y[train_idx], y[test_idx]
-
-    # 标准化
+    # 标准化（scaler 随模型一起导出，Flink 推理时用同一份 mean/scale）
     scaler = StandardScaler()
     X_train_scaled = scaler.fit_transform(X_train)
     X_test_scaled = scaler.transform(X_test)
@@ -360,25 +203,26 @@ def main():
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     model_filename = f"{MODEL_TYPE}_model_{timestamp}.json"
     model_path = os.path.join(OUTPUT_DIR, model_filename)
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
     export_model_to_json(model, scaler, model_path)
     print(f"模型已保存至: {model_path}")
 
-    # 生成描述文件
+    # 生成描述文件（register_model.py 读取）
     description = {
         'version': timestamp,
         'model_type': MODEL_TYPE,
         'created_at': datetime.now().isoformat(),
         'hdfs_path': f"/models/anomaly/{model_filename}",
         'local_path': model_path,
-        'training_samples': X.shape[0],
-        'abnormal_ratio': float(abnormal_ratio),
+        'training_samples': int(X_train.shape[0]),
+        'abnormal_ratio': float(y_train.mean()),
         'n_estimators': 50,
         'max_depth': 12,
         'class_weight': 'balanced',
         'feature_names': ['avg_temperature', 'max_vibration', 'current_variance', 'pressure_change_rate'],
         'metrics': {
             'accuracy': float(accuracy),
-            'f1_score': float(f1_anomaly),
+            'f1_score': float(f1_anomaly),          # 异常类 F1，与 ModelTrainingJob 的发布判据同口径
             'precision': float(precision_anomaly),
             'recall': float(recall_anomaly)
         }
@@ -388,13 +232,6 @@ def main():
         json.dump(description, f, indent=2)
     print(f"模型描述文件已保存至: {desc_path}")
 
-    # 更新本地索引
-    index_path = os.path.join(OUTPUT_DIR, f"{MODEL_TYPE}_current_version.txt")
-    with open(index_path, 'w') as f:
-        f.write(model_path)
-    print(f"当前版本索引已更新: {index_path}")
-
 
 if __name__ == '__main__':
     main()
-

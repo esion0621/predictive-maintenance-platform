@@ -14,4 +14,6 @@ public class DeviceInfo {
     private String deviceType;
     private LocalDate installDate;
     private String location;
+    /** 设计寿命（天） */
+    private Integer designLifeDays;
 }

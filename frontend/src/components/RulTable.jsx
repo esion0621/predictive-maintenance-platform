@@ -7,15 +7,12 @@ const RulTable = ({ rulData, devicesLatest }) => {
   const [sortBy, setSortBy] = useState('rul_asc') // rul_asc, rul_desc, device_asc
   const pageSize = 5
 
-  // 合并数据
-  const merged = rulData.map(rul => {
-    const latest = devicesLatest.find(d => d.deviceId === rul.deviceId)
-    return { ...rul, anomalyScore: latest?.anomalyScore || 0 }
-  })
-
-  // 排序
+  // 合并 + 排序：依赖项是 props 与 sortBy，merged 在 useMemo 内部生成，缓存才会生效
   const sortedData = useMemo(() => {
-    const data = [...merged]
+    const data = rulData.map(rul => {
+      const latest = devicesLatest.find(d => d.deviceId === rul.deviceId)
+      return { ...rul, anomalyScore: latest?.online !== false ? (latest?.anomalyScore ?? 0) : 0 }
+    })
     if (sortBy === 'rul_asc') {
       data.sort((a, b) => a.predictedRul - b.predictedRul)
     } else if (sortBy === 'rul_desc') {
@@ -24,7 +21,7 @@ const RulTable = ({ rulData, devicesLatest }) => {
       data.sort((a, b) => a.deviceId.localeCompare(b.deviceId))
     }
     return data
-  }, [merged, sortBy])
+  }, [rulData, devicesLatest, sortBy])
 
   // 分页
   const totalPages = Math.ceil(sortedData.length / pageSize)
@@ -41,7 +38,7 @@ const RulTable = ({ rulData, devicesLatest }) => {
     setCurrentPage(1) // 重置到第一页
   }
 
-  if (merged.length === 0) {
+  if (sortedData.length === 0) {
     return <div className="no-rul-data">暂无剩余寿命数据</div>
   }
 

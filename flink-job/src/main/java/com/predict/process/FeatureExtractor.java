@@ -14,6 +14,11 @@ import org.apache.flink.util.Collector;
 import java.util.ArrayList;
 import java.util.List;
 
+/**
+ * 手写滑动窗口：窗口长度 WINDOW_SIZE_MS、滑动步长 WINDOW_SLIDE_MS，按事件时间对齐。
+ * 窗口 [windowEnd - WINDOW_SIZE_MS, windowEnd] 两端闭区间；窗口结束时输出四个特征。
+ * ModelTrainingJob 的离线特征必须使用完全相同的窗口定义与公式。
+ */
 public class FeatureExtractor extends KeyedProcessFunction<String, SensorData, FeatureWindow> {
 
     private transient ListState<SensorData> windowBuffer;
@@ -54,42 +59,51 @@ public class FeatureExtractor extends KeyedProcessFunction<String, SensorData, F
         windowBuffer.get().forEach(buffer::add);
         if (buffer.isEmpty()) return;
 
-        // 过滤出窗口内数据：时间戳在 [timestamp - WINDOW_SIZE, timestamp] 范围内
+        // 清理过期数据：只保留仍可能落在后续窗口内的数据（timestamp > timestamp - WINDOW_SIZE）
         long windowStart = timestamp - JobConfig.WINDOW_SIZE_MS;
+        windowBuffer.clear();
         List<SensorData> windowData = new ArrayList<>();
+        List<SensorData> retained = new ArrayList<>();
         for (SensorData data : buffer) {
+            if (data.getTimestamp() > windowStart) {
+                retained.add(data);
+            }
+            // 与 Flink 窗口语义一致：两端闭区间
             if (data.getTimestamp() >= windowStart && data.getTimestamp() <= timestamp) {
                 windowData.add(data);
             }
         }
+        retained.forEach(windowBuffer::add);
 
         if (windowData.isEmpty()) return;
 
-        // 计算特征
-        double avgTemp = windowData.stream().mapToDouble(SensorData::getTemperature).average().orElse(0.0);
-        double maxVib = windowData.stream().mapToDouble(SensorData::getVibration).max().orElse(0.0);
-        double avgCurrent = windowData.stream().mapToDouble(SensorData::getCurrent).average().orElse(0.0);
-        double currentVariance = windowData.stream().mapToDouble(d -> Math.pow(d.getCurrent() - avgCurrent, 2)).average().orElse(0.0);
+        // 计算特征（buffer 为到达顺序，生产者按 device_id 分区后即时间顺序）
+        double avgTemp = 0, maxVib = -Double.MAX_VALUE, sumCurrent = 0;
+        for (SensorData d : windowData) {
+            avgTemp += d.getTemperature();
+            maxVib = Math.max(maxVib, d.getVibration());
+            sumCurrent += d.getCurrent();
+        }
+        avgTemp /= windowData.size();
+        double avgCurrent = sumCurrent / windowData.size();
+        double currentVariance = 0;
+        for (SensorData d : windowData) {
+            currentVariance += Math.pow(d.getCurrent() - avgCurrent, 2);
+        }
+        currentVariance /= windowData.size();
         double pressureChangeRate = windowData.get(windowData.size() - 1).getPressure() - windowData.get(0).getPressure();
 
-        FeatureWindow feature = new FeatureWindow(
+        SensorData last = windowData.get(windowData.size() - 1);
+        double[] lastSensor = {last.getTemperature(), last.getVibration(), last.getCurrent(), last.getPressure()};
+
+        out.collect(new FeatureWindow(
                 ctx.getCurrentKey(),
                 timestamp,
                 avgTemp,
                 maxVib,
                 currentVariance,
-                pressureChangeRate
-        );
-        out.collect(feature);
-
-        // 清理过期数据：保留最近一个窗口长度内的数据，确保滑动窗口重叠正确
-        windowBuffer.clear();
-        long expireThreshold = timestamp - JobConfig.WINDOW_SIZE_MS;
-        for (SensorData data : buffer) {
-            if (data.getTimestamp() > expireThreshold) {
-                windowBuffer.add(data);
-            }
-        }
+                pressureChangeRate,
+                lastSensor
+        ));
     }
 }
-

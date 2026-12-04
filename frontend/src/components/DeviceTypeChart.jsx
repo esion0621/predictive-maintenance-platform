@@ -75,11 +75,12 @@ const DeviceTypeChart = () => {
         const infos = infoRes.data || []
         const typeMap = {}
         devices.forEach(device => {
+          if (device.online === false) return
           const info = infos.find(i => i.deviceId === device.deviceId)
           const type = info?.deviceType || '未知'
           if (!typeMap[type]) typeMap[type] = { total: 0, abnormal: 0 }
           typeMap[type].total++
-          if (device.anomalyScore > 0.8) typeMap[type].abnormal++
+          if (device.anomalyScore >= 0.8) typeMap[type].abnormal++
         })
         const types = Object.keys(typeMap)
         const scatterData = types.map((t, i) => ({

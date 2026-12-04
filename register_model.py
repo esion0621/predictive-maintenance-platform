@@ -12,13 +12,19 @@ import os
 import sys
 import pymysql
 
+
+def env(key, default=''):
+    value = os.environ.get(key, '').strip()
+    return value if value else default
+
+
 MYSQL_CONFIG = {
-    'host': 'master',
-    'user': 'root',
-    'password': '',
+    'host': env('MYSQL_HOST', 'master'),
+    'user': env('MYSQL_USER', 'root'),
+    'password': env('MYSQL_PASSWORD'),
     'database': 'predictive_maintenance'
 }
-DESCRIPTION_DIR = '/home/hadoop/tmp'
+DESCRIPTION_DIR = env('MODEL_OUTPUT_DIR', '/home/hadoop/tmp')
 
 
 def find_latest_description():

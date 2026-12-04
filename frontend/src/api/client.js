@@ -27,8 +27,11 @@ export const getRecentAlarms = (limit = 20) => api.get('/devices/alarms', { para
 export const getDeviceHistory = (deviceId, startDate, endDate, pageNum = 1, pageSize = 30) =>
   api.get(`/devices/${deviceId}/history`, { params: { startDate, endDate, pageNum, pageSize } })
 
-// 获取设备剩余寿命
+// 获取设备剩余寿命（单台）
 export const getDeviceRul = (deviceId) => api.get(`/devices/${deviceId}/rul`)
+
+// 获取所有设备的剩余寿命（批量，一次请求）
+export const getAllDevicesRul = () => api.get('/devices/rul')
 
 // 获取告警统计（按设备）
 export const getAlarmStats = (days = 7) => api.get('/devices/reports/alarm-stats', { params: { days } })

@@ -18,5 +18,9 @@ public class AlarmEvent {
     private String source;
     private String ruleId;
     private Integer isHandled;
+    /** 去重指纹：设备 + 来源/规则 + 时间桶 */
+    private String fingerprint;
+    /** 同一指纹的命中次数 */
+    private Integer alarmCount;
 }
 

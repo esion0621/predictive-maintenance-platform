@@ -3,15 +3,17 @@ package com.predict.model;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.predict.utils.HdfsUtils;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.List;
 
+/**
+ * 随机森林分类模型的 JSON 表示（由 ModelExportUtils / train_init_model.py 导出）。
+ * 推理流程：先按导出的 scaler 做标准化，再逐棵树按 feature <= threshold 走左子树，
+ * 输出"投票为异常的树占比"。训练侧必须用同一份 mean/std 做标准化。
+ */
 public class RandomForestModel implements Serializable {
-    private static final Logger LOG = LoggerFactory.getLogger(RandomForestModel.class);
     private final List<Tree> trees;
     private final double[] mean;
     private final double[] scale;
@@ -40,11 +42,21 @@ public class RandomForestModel implements Serializable {
 
     public static RandomForestModel loadFromHdfs(String hdfsPath) throws Exception {
         String jsonContent = HdfsUtils.readFileAsString(hdfsPath);
+        if (jsonContent == null) {
+            throw new IllegalStateException("Model file not found on HDFS: " + hdfsPath);
+        }
+        return fromJson(jsonContent);
+    }
+
+    public static RandomForestModel fromJson(String jsonContent) throws Exception {
         ObjectMapper mapper = new ObjectMapper();
         JsonNode root = mapper.readTree(jsonContent);
 
         // 解析标准化参数
         JsonNode scalerNode = root.get("scaler");
+        if (scalerNode == null || scalerNode.get("mean") == null || scalerNode.get("scale") == null) {
+            throw new IllegalArgumentException("Model JSON is missing scaler.mean / scaler.scale");
+        }
         double[] mean = new double[scalerNode.get("mean").size()];
         double[] scale = new double[scalerNode.get("scale").size()];
         for (int i = 0; i < mean.length; i++) {
