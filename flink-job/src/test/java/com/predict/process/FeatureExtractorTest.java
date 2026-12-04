@@ -65,7 +65,7 @@ class FeatureExtractorTest {
         expectedVar /= 9;
         assertEquals(expectedVar, w.getCurrentVariance(), 1e-9);   // 总体方差
         assertEquals(-8.0, w.getPressureChangeRate(), 1e-9);       // 末条 91 - 首条 99
-        assertEquals(48.0, w.getLastSensor()[0], 1e-9);
+        assertEquals(49.0, w.getLastSensor()[0], 1e-9);   // 40 + 9
         assertEquals(0.9, w.getLastSensor()[1], 1e-9);
         assertEquals(1.9, w.getLastSensor()[2], 1e-9);
         assertEquals(91.0, w.getLastSensor()[3], 1e-9);
@@ -84,6 +84,6 @@ class FeatureExtractorTest {
         assertEquals(10000L, out.get(0).getWindowEndTime());
         assertEquals(47.5, out.get(0).getAvgTemperature(), 1e-9);  // (45 + 50) / 2
         assertEquals(20000L, out.get(1).getWindowEndTime());
-        assertEquals(55.0, out.get(1).getAvgTemperature(), 1e-9);   // (45 + 50 + 60) / 3
+        assertEquals((45 + 50 + 60) / 3.0, out.get(1).getAvgTemperature(), 1e-9);   // 窗口 [−10000, 20000] 含 3 条
     }
 }
